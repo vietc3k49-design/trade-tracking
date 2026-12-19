@@ -384,6 +384,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
             elif path == "/api/vessels":
                 self.send_json(latest_vessels(conn))
+            elif path == "/api/runs":
+                rows = conn.execute(
+                    "SELECT * FROM collection_runs ORDER BY collected_at DESC LIMIT 30"
+                ).fetchall()
+                self.send_json([dict(r) for r in rows])
             elif path == "/api/runs/latest":
                 row = conn.execute(
                     "SELECT * FROM collection_runs ORDER BY collected_at DESC LIMIT 1"

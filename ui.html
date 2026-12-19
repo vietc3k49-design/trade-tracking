@@ -64,6 +64,10 @@
     Bấm vào tàu trong danh sách để bản đồ bay tới vị trí.
    </div>
   </div>
+  <div class="box"><h3>LOG CẬP NHẬT (MUSE CRAWL)</h3>
+   <div class="legend" id="nextcrawl"></div>
+   <div id="runlog" class="legend"></div>
+  </div>
  </aside>
  <div id="map"></div>
 </main>
@@ -72,8 +76,6 @@
 const map = L.map('map').setView([16.5,107.5],7);
 L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
  {attribution:'Tiles © Esri — Esri, Maxar, Earthstar Geographics'}).addTo(map);
-L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_only_labels/{z}/{x}/{y}{r}.png',
- {attribution:'© OpenStreetMap © CARTO', opacity:.8}).addTo(map);
 let vessels=[], markers={};
 function color(h){return h===null?'#64748b':h<1?'#22c55e':h<6?'#facc15':'#f87171'}
 function badge(h){return h===null?['CHƯA CÓ','old']:h<1?['TƯƠI','']:h<6?['1–6H','mid']:['CŨ','old']}
@@ -83,8 +85,10 @@ function gotoArea(){const v=document.getElementById('area').value;
 function fitAll(){const pts=vessels.filter(v=>v.lat!==null).map(v=>[v.lat,v.lon]);
  if(pts.length)map.fitBounds(pts,{padding:[60,60],maxZoom:11})}
 async function load(){
- const [vs,run]=await Promise.all([fetch('/api/vessels').then(r=>r.json()),
-  fetch('/api/runs/latest').then(r=>r.json()).catch(()=>null)]);
+ const [vs,run,runs]=await Promise.all([fetch('/api/vessels').then(r=>r.json()),
+  fetch('/api/runs/latest').then(r=>r.json()).catch(()=>null),
+  fetch('/api/runs').then(r=>r.json()).catch(()=>[])]);
+ renderLog(runs);
  vessels=vs; render();
  document.getElementById('count').textContent=vs.length;
  const ages=vs.map(v=>v.ais_age_hours).filter(h=>h!==null);
@@ -125,6 +129,20 @@ async function addShip(){
   body:JSON.stringify({mmsi,name})}).then(r=>r.json()).catch(()=>null);
  msg.textContent=r&&r.ok?`Đã thêm ${mmsi} vào danh-sach-tau.txt. Nhớ git push, hoặc nhắn Muse để crawl ngay.`:(r&&r.error)||'Lỗi thêm tàu.';
  if(r&&r.ok){document.getElementById('newmmsi').value='';document.getElementById('newname').value='';load()}
+}
+function renderLog(runs){
+ const now=new Date(); const next=new Date(now);
+ next.setMinutes(36,0,0); if(next<=now)next.setHours(next.getHours()+1);
+ const mins=Math.round((next-now)/60000);
+ document.getElementById('nextcrawl').innerHTML=
+  `Muse crawl MarineTraffic mỗi 1 giờ (phút 36).<br>Lần crawl kế tiếp: <b style="color:#7dd3fc">${next.toLocaleTimeString('vi-VN',{hour:'2-digit',minute:'2-digit'})}</b> (còn khoảng ${mins} phút).<br>Runner local kéo GitHub + nạp mỗi 5 phút.`;
+ document.getElementById('runlog').innerHTML = runs.length ? runs.map(r=>{
+  const t=(r.collected_at||'').replace('T',' ').slice(5,16);
+  const ago=r.collected_at?ageText((Date.now()-new Date(r.collected_at))/3600000):'';
+  return `<div style="border-top:1px solid #1e3a5f;padding:6px 0">
+   <b style="color:#e2e8f0">${t}</b> · ${ago}<br>
+   ${r.ok_count}/${r.vessel_count} tàu ok${r.error_count?` · <span style="color:#f87171">${r.error_count} lỗi</span>`:''} · ${r.source||''}</div>`;
+ }).join('') : 'Chưa có lần crawl nào.';
 }
 load().then(fitAll); setInterval(load,60000);
 </script></body></html>
