@@ -1,0 +1,32 @@
+{
+  "run_id": "2026-12-19T17:30+07:00",
+  "collected_at": "2026-12-19T17:30:00+07:00",
+  "source": "MarineTraffic via Muse browser (parallel)",
+  "vessels": [
+    {
+      "mmsi": "574014764",
+      "name": "VINASHINE 666",
+      "shipid": "7652596",
+      "status": "ok",
+      "ais_received_at": "2026-12-19T17:24:00+07:00",
+      "lat": 17.9276,
+      "lon": 106.5161,
+      "coordinate_source": "map hover box zoom17, approx +-30-50m",
+      "speed_kn": 0.1,
+      "course_deg": 49,
+      "heading_deg": null,
+      "nav_status": "Stopped",
+      "draught_m": 4.7,
+      "origin_port": "Hai Phong (VN HPH)",
+      "atd": "2026-12-17T13:28:00+07:00",
+      "destination_port": null,
+      "eta": null,
+      "vessel_type": "Dry Cargo",
+      "flag": "VN",
+      "call_sign": "XVXS2",
+      "ais_class": "Class A terrestrial",
+      "length_m": 79,
+      "width_m": 14
+    }
+  ]
+}
