@@ -191,12 +191,24 @@ def ingest_payload(conn: sqlite3.Connection, payload: dict) -> dict:
         ais_at = v.get("ais_received_at") or collected_at
         cur = conn.execute(
             """
-            INSERT OR IGNORE INTO observations
+            INSERT INTO observations
                 (mmsi, ais_received_at, collected_at, run_id, lat, lon,
                  coordinate_source, speed_kn, course_deg, heading_deg,
                  nav_status, draught_m, origin_port, atd,
                  destination_port, eta, status, error, raw_json)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(mmsi, ais_received_at) DO UPDATE SET
+                collected_at = excluded.collected_at, run_id = excluded.run_id,
+                lat = excluded.lat, lon = excluded.lon,
+                coordinate_source = excluded.coordinate_source,
+                speed_kn = excluded.speed_kn, course_deg = excluded.course_deg,
+                heading_deg = excluded.heading_deg,
+                nav_status = excluded.nav_status, draught_m = excluded.draught_m,
+                origin_port = excluded.origin_port, atd = excluded.atd,
+                destination_port = excluded.destination_port, eta = excluded.eta,
+                status = excluded.status, error = excluded.error,
+                raw_json = excluded.raw_json
+            WHERE observations.status != 'ok' AND excluded.status = 'ok'
             """,
             (
                 str(v["mmsi"]), ais_at, collected_at, run_id,
