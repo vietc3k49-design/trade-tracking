@@ -263,7 +263,8 @@ def latest_vessels(conn: sqlite3.Connection) -> list[dict]:
         FROM vessels v
         LEFT JOIN observations o ON o.id = (
             SELECT id FROM observations
-            WHERE mmsi = v.mmsi ORDER BY ais_received_at DESC, id DESC LIMIT 1
+            WHERE mmsi = v.mmsi AND status = 'ok' AND lat IS NOT NULL
+            ORDER BY ais_received_at DESC, id DESC LIMIT 1
         )
         WHERE v.tracking = 1
         ORDER BY v.name, v.mmsi
