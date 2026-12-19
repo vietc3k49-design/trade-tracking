@@ -16,8 +16,10 @@ Luon du lieu (phuong an chinh):
 
 Dinh dang file run JSON: xem data/inbox/sample-run-2026-12-19-1536.json
 Chong trung: observation khoa (mmsi, ais_received_at); nap lai cung file khong nhan doi.
-Bao mat: server mac dinh chi nghe 127.0.0.1. POST /api/ingest chi bat khi dat
-bien moi truong INGEST_TOKEN va gui header X-Ingest-Token trung khop.
+Bao mat: server mac dinh chi nghe 127.0.0.1. POST /api/ingest: neu dat bien
+moi truong INGEST_TOKEN thi phai gui header X-Ingest-Token trung khop; neu
+chua dat token thi chi chap nhan ket noi tu 127.0.0.1/::1 (Chrome extension
+local). GET /api/danh-sach tra danh sach tau tu data/danh-sach-tau.txt.
 """
 
 from __future__ import annotations
@@ -395,6 +397,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            elif path == "/api/danh-sach":
+                self.send_json({"vessels": parse_vessels_txt()})
             elif path == "/api/vessels":
                 self.send_json(latest_vessels(conn))
             elif path == "/api/runs":
@@ -460,8 +464,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "not found"}, 404)
             return
         token = os.environ.get("INGEST_TOKEN")
-        if not token or self.headers.get("X-Ingest-Token") != token:
-            self.send_json({"error": "ingest disabled or bad token"}, 403)
+        if token:
+            if self.headers.get("X-Ingest-Token") != token:
+                self.send_json({"error": "bad token"}, 403)
+                return
+        elif self.client_address[0] not in ("127.0.0.1", "::1"):
+            self.send_json({"error": "ingest chi cho phep tu 127.0.0.1 khi chua dat INGEST_TOKEN"}, 403)
             return
         length = int(self.headers.get("Content-Length") or 0)
         try:
