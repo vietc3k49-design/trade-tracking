@@ -1,0 +1,11 @@
+{
+  "run_id": "run-2026-12-19-1807",
+  "collected_at": "2026-12-19T18:07:00+07:00",
+  "source": "MarineTraffic via Chrome may nguoi dung (test)",
+  "vessels": [
+    {"mmsi":"574710294","name":"P1 LUOI 82 B12 75","shipid":"6659092","status":"ok","ais_received_at":"2026-12-19T06:19:00+07:00","lat":17.8424,"lon":106.4718,"coordinate_source":"map_box","speed_kn":6.0,"course_deg":334,"heading_deg":null,"nav_status":"Class B","draught_m":null,"origin_port":"Hon La (VN HLP)","atd":"2026-01-11T06:26:00+07:00","destination_port":null,"eta":null},
+    {"mmsi":"574565562","name":"RAP GHE 38 A25","shipid":"7065150","status":"ok","ais_received_at":"2026-12-19T00:50:00+07:00","lat":18.3045,"lon":106.1413,"coordinate_source":"map_box","speed_kn":4.4,"course_deg":166,"heading_deg":null,"nav_status":"Class B","draught_m":null,"origin_port":"Son Duong (VN SDP)","atd":"2026-04-25T23:42:00+07:00","destination_port":null,"eta":null},
+    {"mmsi":"574014764","name":"VINASHINE 666","shipid":"7652596","status":"ok","ais_received_at":"2026-12-19T17:59:00+07:00","lat":17.9276,"lon":106.5161,"coordinate_source":"map_box","speed_kn":0.3,"course_deg":14,"heading_deg":null,"nav_status":"Stopped","draught_m":4.7,"origin_port":"Hai Phong (VN HPH)","atd":"2026-12-17T13:28:00+07:00","destination_port":null,"eta":null},
+    {"mmsi":"574403259","name":"THUAN TRUNG 16","shipid":"9517162","status":"ok","ais_received_at":"2026-12-19T17:59:00+07:00","lat":17.9299,"lon":106.5148,"coordinate_source":"map_box","speed_kn":0.2,"course_deg":39,"heading_deg":null,"nav_status":"Stopped","draught_m":null,"origin_port":"Van Phong (VN VPH)","atd":"2026-12-16T06:54:00+07:00","destination_port":"Van Phong (VN VPH)","eta":null}
+  ]
+}
