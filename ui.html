@@ -94,7 +94,7 @@ async function load(){
  const ages=vs.map(v=>v.ais_age_hours).filter(h=>h!==null);
  document.getElementById('newest').textContent=ages.length?ageText(Math.min(...ages)):'—';
  document.getElementById('lastrun').textContent=run&&run.collected_at?run.collected_at.replace('T',' ').slice(0,16):'—';
- document.getElementById('updated').textContent='Cập nhật '+new Date().toLocaleTimeString('vi-VN')+' · tự làm mới mỗi 60s';
+ document.getElementById('updated').textContent='Cập nhật '+new Date().toLocaleTimeString('vi-VN')+' · tự làm mới mỗi 10s khi cmd nạp dữ liệu mới';
 }
 function render(){
  const q=document.getElementById('search').value.toLowerCase();
@@ -144,5 +144,5 @@ function renderLog(runs){
    ${r.ok_count}/${r.vessel_count} tàu ok${r.error_count?` · <span style="color:#f87171">${r.error_count} lỗi</span>`:''} · ${r.source||''}</div>`;
  }).join('') : 'Chưa có lần crawl nào.';
 }
-load().then(fitAll); setInterval(load,60000);
+load().then(fitAll); setInterval(load,10000);
 </script></body></html>
