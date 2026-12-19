@@ -135,7 +135,7 @@ function renderLog(runs){
  next.setMinutes(0,0,0); next.setHours(now.getHours()+1);
  const mins=Math.round((next-now)/60000);
  document.getElementById('nextcrawl').innerHTML=
-  `Muse crawl MarineTraffic mỗi 1 giờ, đồng bộ runner local.<br>Lần crawl kế tiếp: <b style="color:#7dd3fc">${next.toLocaleTimeString('vi-VN',{hour:'2-digit',minute:'2-digit'})}</b> (còn khoảng ${mins} phút).<br>Runner local kéo GitHub + nạp mỗi 1 giờ.`;
+  `Muse crawl MarineTraffic mỗi 1 giờ, đồng bộ runner local.<br>Lần crawl kế tiếp: <b style="color:#7dd3fc">${next.toLocaleTimeString('vi-VN',{hour:'2-digit',minute:'2-digit'})}</b> (còn khoảng ${mins} phút).<br>Runner local kéo GitHub + nạp mỗi 5 phút.`;
  document.getElementById('runlog').innerHTML = runs.length ? runs.map(r=>{
   const t=(r.collected_at||'').replace('T',' ').slice(5,16);
   const ago=r.collected_at?ageText((Date.now()-new Date(r.collected_at))/3600000):'';
