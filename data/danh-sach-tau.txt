@@ -1,0 +1,7 @@
+# Danh sach tau theo doi - moi dong mot tau
+# Dinh dang: MMSI | Ten tau | shipid MarineTraffic (neu biet, co the bo trong)
+# Dong bat dau bang # la ghi chu. Dong trong duoc bo qua.
+# Vi du:
+# 574012345 | TEN TAU MAU | 1234567
+574710294 | P1 LUOI 82 B12 75 | 6659092
+574565562 | RAP GHE 38 A25 | 7065150
