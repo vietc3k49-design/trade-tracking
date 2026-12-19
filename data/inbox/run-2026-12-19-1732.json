@@ -1,0 +1,32 @@
+{
+  "run_id": "2026-12-19T17:32+07:00",
+  "collected_at": "2026-12-19T17:32:00+07:00",
+  "source": "MarineTraffic via Muse browser (parallel)",
+  "vessels": [
+    {
+      "mmsi": "574403259",
+      "name": "THUAN TRUNG 16",
+      "shipid": "9517162",
+      "status": "ok",
+      "ais_received_at": "2026-12-19T17:24:00+07:00",
+      "lat": 17.9298,
+      "lon": 106.515,
+      "coordinate_source": "map hover box zoom17-18, approx +-30-50m",
+      "speed_kn": 0.2,
+      "course_deg": 13,
+      "heading_deg": null,
+      "nav_status": "Stopped",
+      "draught_m": null,
+      "origin_port": "Van Phong (VN VPH)",
+      "atd": "2026-12-16T06:54:00+07:00",
+      "destination_port": "Van Phong (VN VPH)",
+      "eta": null,
+      "vessel_type": "Dry Cargo",
+      "flag": "VN",
+      "call_sign": "XVNT4",
+      "ais_class": "Class A terrestrial",
+      "length_m": 79,
+      "width_m": 15
+    }
+  ]
+}
