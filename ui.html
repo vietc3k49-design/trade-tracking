@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AIS Hub — Theo dõi tàu</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+ *{box-sizing:border-box} body{margin:0;font-family:system-ui,Segoe UI,Arial,sans-serif;background:#0b1220;color:#e2e8f0;height:100vh;display:flex;flex-direction:column}
+ header{display:flex;align-items:center;gap:10px;padding:10px 14px;background:#0f1b30;border-bottom:1px solid #1e3a5f;flex-wrap:wrap}
+ header .dot{width:10px;height:10px;border-radius:50%;background:#22c55e}
+ header b{font-size:18px} header span{color:#94a3b8}
+ .chip{background:#16283f;border:1px solid #274a73;border-radius:8px;padding:4px 10px;font-size:13px}
+ .chip b{color:#7dd3fc;font-size:13px}
+ #updated{margin-left:auto;color:#94a3b8;font-size:13px}
+ main{flex:1;display:flex;min-height:0}
+ aside{width:340px;overflow-y:auto;padding:12px;background:#0d1729;border-right:1px solid #1e3a5f}
+ .box{background:#101f36;border:1px solid #1e3a5f;border-radius:12px;padding:12px;margin-bottom:12px}
+ .box h3{margin:0 0 10px;font-size:12px;letter-spacing:.08em;color:#94a3b8}
+ select,input{width:100%;background:#0b1220;color:#e2e8f0;border:1px solid #274a73;border-radius:8px;padding:9px;margin-bottom:8px}
+ .row{display:flex;gap:8px}.row input{flex:1;min-width:0}
+ button{background:#38bdf8;color:#082f49;border:0;border-radius:8px;padding:9px 16px;font-weight:700;cursor:pointer}
+ .ship{border:1px solid #1e3a5f;border-left:4px solid #22c55e;border-radius:10px;padding:10px;margin-bottom:8px;cursor:pointer;background:#0f1b30}
+ .ship:hover{background:#16283f}.ship .name{font-weight:700}
+ .ship .meta{color:#7dd3fc;font-size:13px}.ship .pos{color:#94a3b8;font-size:13px}
+ .badge{float:right;font-size:11px;padding:2px 8px;border-radius:6px;background:#14532d;color:#86efac}
+ .badge.old{background:#450a0a;color:#fca5a5}.badge.mid{background:#422006;color:#fcd34d}
+ #map{flex:1}
+ .legend{font-size:12px;color:#94a3b8;line-height:1.7}
+ .sw{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
+</style></head><body>
+<header>
+ <div class="dot"></div><b>AIS Hub</b><span>theo dõi tàu biển</span>
+ <div class="chip">Tàu <b id="count">-</b></div>
+ <div class="chip">Mới nhất <b id="newest">-</b></div>
+ <div class="chip">Nạp cuối <b id="lastrun">-</b></div>
+ <div id="updated">Đang tải…</div>
+</header>
+<main>
+ <aside>
+  <div class="box"><h3>KHU VỰC</h3>
+   <select id="area" onchange="gotoArea()">
+    <option value="all">Tất cả tàu đang theo dõi</option>
+    <option value="16.5,107.5,7">Miền Trung (Hà Tĩnh – Quảng Bình)</option>
+    <option value="10.45,107.05,10">Vũng Tàu – Cái Mép – TP.HCM</option>
+    <option value="20.85,106.9,10">Hải Phòng – Quảng Ninh</option>
+    <option value="9.5,105.5,8">Đồng bằng sông Cửu Long</option>
+   </select>
+   <input id="search" placeholder="Tìm theo tên hoặc MMSI…" oninput="render()">
+   <div class="legend" id="summary"></div>
+  </div>
+  <div class="box"><h3>THEO DÕI (<span id="trackcount">0</span>)</h3>
+   <div class="row">
+    <input id="newmmsi" placeholder="MMSI" maxlength="9">
+    <input id="newname" placeholder="Tên tàu (tuỳ chọn)">
+    <button onclick="addShip()">Thêm</button>
+   </div>
+   <div class="legend" id="addmsg"></div>
+   <div id="ships"></div>
+  </div>
+  <div class="box"><h3>CHÚ THÍCH TUỔI TÍN HIỆU</h3>
+   <div class="legend">
+    <span class="sw" style="background:#22c55e"></span>Tươi: dưới 1 giờ<br>
+    <span class="sw" style="background:#facc15"></span>1–6 giờ<br>
+    <span class="sw" style="background:#f87171"></span>Cũ: trên 6 giờ<br>
+    Bấm vào tàu trong danh sách để bản đồ bay tới vị trí.
+   </div>
+  </div>
+ </aside>
+ <div id="map"></div>
+</main>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const map = L.map('map').setView([16.5,107.5],7);
+L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+ {attribution:'Tiles © Esri — Esri, Maxar, Earthstar Geographics'}).addTo(map);
+L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_only_labels/{z}/{x}/{y}{r}.png',
+ {attribution:'© OpenStreetMap © CARTO', opacity:.8}).addTo(map);
+let vessels=[], markers={};
+function color(h){return h===null?'#64748b':h<1?'#22c55e':h<6?'#facc15':'#f87171'}
+function badge(h){return h===null?['CHƯA CÓ','old']:h<1?['TƯƠI','']:h<6?['1–6H','mid']:['CŨ','old']}
+function ageText(h){if(h===null)return'—';if(h<1)return Math.round(h*60)+' phút trước';return h.toFixed(1)+' giờ trước'}
+function gotoArea(){const v=document.getElementById('area').value;
+ if(v==='all'){fitAll()}else{const[a,b,c]=v.split(',').map(Number);map.flyTo([a,b],c)}}
+function fitAll(){const pts=vessels.filter(v=>v.lat!==null).map(v=>[v.lat,v.lon]);
+ if(pts.length)map.fitBounds(pts,{padding:[60,60],maxZoom:11})}
+async function load(){
+ const [vs,run]=await Promise.all([fetch('/api/vessels').then(r=>r.json()),
+  fetch('/api/runs/latest').then(r=>r.json()).catch(()=>null)]);
+ vessels=vs; render();
+ document.getElementById('count').textContent=vs.length;
+ const ages=vs.map(v=>v.ais_age_hours).filter(h=>h!==null);
+ document.getElementById('newest').textContent=ages.length?ageText(Math.min(...ages)):'—';
+ document.getElementById('lastrun').textContent=run&&run.collected_at?run.collected_at.replace('T',' ').slice(0,16):'—';
+ document.getElementById('updated').textContent='Cập nhật '+new Date().toLocaleTimeString('vi-VN')+' · tự làm mới mỗi 60s';
+}
+function render(){
+ const q=document.getElementById('search').value.toLowerCase();
+ const list=vessels.filter(v=>!q||(v.name||'').toLowerCase().includes(q)||v.mmsi.includes(q));
+ document.getElementById('trackcount').textContent=vessels.length;
+ document.getElementById('summary').textContent=`Hiển thị ${list.length} / ${vessels.length} tàu · ${vessels.filter(v=>v.ais_age_hours!==null&&v.ais_age_hours<1).length} tươi · ${vessels.filter(v=>v.ais_age_hours===null||v.ais_age_hours>=6).length} cũ`;
+ const box=document.getElementById('ships');box.innerHTML='';
+ for(const v of list){
+  const[b,cls]=badge(v.ais_age_hours);
+  const d=document.createElement('div');d.className='ship';
+  d.style.borderLeftColor=color(v.ais_age_hours);
+  d.innerHTML=`<span class="badge ${cls}">${b}</span><div class="name">${v.name||'(chưa rõ tên)'}</div>
+   <div class="meta">MMSI ${v.mmsi}${v.vessel_type?' · '+v.vessel_type:''}</div>
+   <div class="pos">${v.lat!==null?v.lat.toFixed(5)+', '+v.lon.toFixed(5):'chưa có tọa độ'} · ${v.speed_kn??'—'} kn · ${ageText(v.ais_age_hours)}</div>
+   <div class="pos">${v.origin_port?'Từ '+v.origin_port:''}${v.destination_port?' → '+v.destination_port:''}</div>`;
+  d.onclick=()=>{if(v.lat!==null){map.flyTo([v.lat,v.lon],13);markers[v.mmsi]&&markers[v.mmsi].openPopup()}};
+  box.appendChild(d);
+ }
+ for(const k in markers){map.removeLayer(markers[k])} markers={};
+ for(const v of vessels){ if(v.lat===null)continue;
+  const m=L.circleMarker([v.lat,v.lon],{radius:9,color:'#fff',weight:2,fillColor:color(v.ais_age_hours),fillOpacity:.95}).addTo(map);
+  m.bindPopup(`<b>${v.name||v.mmsi}</b><br>MMSI ${v.mmsi}<br>${v.lat.toFixed(5)}, ${v.lon.toFixed(5)}<br>${v.speed_kn??'—'} kn · course ${v.course_deg??'—'}°<br>AIS ${v.ais_received_at||'—'} (${ageText(v.ais_age_hours)})<br>${v.origin_port||''} → ${v.destination_port||'chưa rõ'}`);
+  markers[v.mmsi]=m;
+ }
+}
+async function addShip(){
+ const mmsi=document.getElementById('newmmsi').value.trim();
+ const name=document.getElementById('newname').value.trim();
+ const msg=document.getElementById('addmsg');
+ if(!/^\d{9}$/.test(mmsi)){msg.textContent='MMSI phải là 9 chữ số.';return}
+ const r=await fetch('/api/them-tau',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({mmsi,name})}).then(r=>r.json()).catch(()=>null);
+ msg.textContent=r&&r.ok?`Đã thêm ${mmsi} vào danh-sach-tau.txt. Nhớ git push, hoặc nhắn Muse để crawl ngay.`:(r&&r.error)||'Lỗi thêm tàu.';
+ if(r&&r.ok){document.getElementById('newmmsi').value='';document.getElementById('newname').value='';load()}
+}
+load().then(fitAll); setInterval(load,60000);
+</script></body></html>

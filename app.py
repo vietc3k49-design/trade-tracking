@@ -374,7 +374,9 @@ class Handler(BaseHTTPRequestHandler):
         conn = connect()
         try:
             if path == "/":
-                body = INDEX_HTML.encode("utf-8")
+                ui_file = BASE / "ui.html"
+                body = (ui_file.read_bytes() if ui_file.exists()
+                        else INDEX_HTML.encode("utf-8"))
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -409,6 +411,33 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path.rstrip("/") or "/"
+        if path == "/api/them-tau":
+            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            except Exception:
+                self.send_json({"error": "bad json"}, 400)
+                return
+            mmsi = str(payload.get("mmsi", "")).strip()
+            name = str(payload.get("name", "")).strip().replace("|", " ")
+            if not (mmsi.isdigit() and len(mmsi) == 9):
+                self.send_json({"error": "MMSI phai la 9 chu so"}, 400)
+                return
+            existing = VESSELS_TXT.read_text(encoding="utf-8") if VESSELS_TXT.exists() else ""
+            if any(line.split("|")[0].strip() == mmsi
+                   for line in existing.splitlines() if line.strip()
+                   and not line.strip().startswith("#")):
+                self.send_json({"error": "Tau da co trong danh sach"}, 409)
+                return
+            with VESSELS_TXT.open("a", encoding="utf-8") as fh:
+                fh.write(f"{mmsi} | {name} |\n")
+            conn = connect()
+            try:
+                load_vessel_list(conn)
+            finally:
+                conn.close()
+            self.send_json({"ok": True, "mmsi": mmsi})
+            return
         if path != "/api/ingest":
             self.send_json({"error": "not found"}, 404)
             return
