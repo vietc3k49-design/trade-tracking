@@ -1,7 +1,7 @@
 "use strict";
 
 const $ = id => document.getElementById(id);
-const state = {tab: "all", filter: "all", vessels: [], jobs: [], selected: null, confirmDeleteMmsi: null, preview: false, previewCandidate: null, pendingLookupJobId: null, importPreviewJobId: null, mapStyle: "satellite"};
+const state = {tab: "all", filter: "all", group: "all",vessels: [], jobs: [], selected: null, confirmDeleteMmsi: null, preview: false, previewCandidate: null, pendingLookupJobId: null, importPreviewJobId: null, mapStyle: "satellite"};
 const freshness = {fresh: "#43dfaa", aging: "#f9c55c", stale: "#ff8480", unknown: "#a1b2c8"};
 const jobLabel = {queued: "Đang chờ Chrome", running: "Đang xử lý", done: "Hoàn tất", error: "Lỗi"};
 const clock = new Intl.DateTimeFormat("vi-VN", {hour: "2-digit", minute: "2-digit"});
@@ -180,8 +180,58 @@ function formatAttemptReason(errorText) {
   return String(errorText || "").trim() || "Không rõ lý do";
 }
 
+// Loại tàu: server gom nhãn MarineTraffic về 4 nhóm; nhãn gốc luôn hiện kèm.
+const GROUP_LABELS = {container: "Container", bulk: "Tàu rời", barge: "Sà lan", other: "Others"};
+
+function vesselGroup(vessel) {
+  return Object.hasOwn(GROUP_LABELS, vessel?.vessel_group) ? vessel.vessel_group : "other";
+}
+
+function vesselTypeText(vessel) {
+  const manual = vessel?.vessel_group_manual ? " (chỉnh tay)" : "";
+  return `${GROUP_LABELS[vesselGroup(vessel)]}${manual} · ${vessel?.vessel_type || "chưa có nhãn"}`;
+}
+
+// Ô chọn nhóm bằng tay cho tàu mà MarineTraffic chỉ ghi nhãn chung chung.
+function groupSelect(vessel) {
+  const wrap = node("label", "selection-detail small-text group-edit", "Nhóm");
+  const select = document.createElement("select");
+  const options = [["", "Tự động theo nhãn"], ...Object.entries(GROUP_LABELS)];
+  for (const [value, text] of options) {
+    const option = node("option", "", text);
+    option.value = value;
+    select.append(option);
+  }
+  select.value = vessel.vessel_group_manual || "";
+  select.addEventListener("change", async () => {
+    select.disabled = true;
+    try {
+      const result = await api("/api/vessels/group", {mmsi: vessel.mmsi, group: select.value || null});
+      vessel.vessel_group_manual = result.vessel_group_manual;
+      vessel.vessel_group = result.vessel_group;
+      renderPanel();
+      renderMap();
+      renderSelection();
+    } catch (error) {
+      select.value = vessel.vessel_group_manual || "";
+      select.disabled = false;
+      setMessage(error.message, true);
+    }
+  });
+  wrap.append(select);
+  return wrap;
+}
+
+function matchesStatus(vessel) {
+  return state.filter === "all" || vesselBucket(vessel) === state.filter;
+}
+
+function matchesGroup(vessel) {
+  return state.group === "all" || vesselGroup(vessel) === state.group;
+}
+
 function matchesFilter(vessel) {
-  return state.filter === "all" ? true : vesselBucket(vessel) === state.filter;
+  return matchesStatus(vessel) && matchesGroup(vessel);
 }
 
 function baseVessels() {
@@ -193,14 +243,25 @@ function baseVessels() {
 function updateFilterCounts() {
   $("tab-count-all").textContent = `(${state.vessels.length})`;
   if (state.tab === "jobs") return;
+  // Mỗi hàng lọc đếm trong phạm vi hàng kia đang chọn, để số đếm khớp danh sách.
   const base = baseVessels();
-  const counts = {all: base.length, fresh: 0, aging: 0, stale: 0, unknown: 0, failed: 0};
-  for (const v of base) {
+  const inGroup = base.filter(matchesGroup);
+  const counts = {all: inGroup.length, fresh: 0, aging: 0, stale: 0, unknown: 0, failed: 0};
+  for (const v of inGroup) {
     counts[vesselBucket(v)]++;
   }
   for (const el of document.querySelectorAll("[data-filter]")) {
     const countEl = el.querySelector(".count");
     if (countEl) countEl.textContent = String(counts[el.dataset.filter] ?? 0);
+  }
+  const inStatus = base.filter(matchesStatus);
+  const groupCounts = {all: inStatus.length, container: 0, bulk: 0, barge: 0, other: 0};
+  for (const v of inStatus) {
+    groupCounts[vesselGroup(v)]++;
+  }
+  for (const el of document.querySelectorAll("[data-group]")) {
+    const countEl = el.querySelector(".count");
+    if (countEl) countEl.textContent = String(groupCounts[el.dataset.group] ?? 0);
   }
 }
 
@@ -642,6 +703,7 @@ function applyTabState(tab) {
     el.setAttribute("aria-pressed", String(el.dataset.tab === nextTab));
   }
   $("filter-bar").hidden = nextTab === "jobs";
+  $("group-bar").hidden = nextTab === "jobs";
 }
 
 function selectVessel(mmsi, focus = true) {
@@ -701,6 +763,15 @@ function setFilter(filter) {
   state.filter = filter;
   for (const el of document.querySelectorAll("[data-filter]")) {
     el.setAttribute("aria-pressed", String(el.dataset.filter === filter));
+  }
+  renderPanel();
+  renderMap();
+}
+
+function setGroup(group) {
+  state.group = group;
+  for (const el of document.querySelectorAll("[data-group]")) {
+    el.setAttribute("aria-pressed", String(el.dataset.group === group));
   }
   renderPanel();
   renderMap();
@@ -800,7 +871,7 @@ function renderSelection() {
     state.confirmDeleteMmsi = state.confirmDeleteMmsi === vessel.mmsi ? null : vessel.mmsi;
     renderSelection();
   }, "small btn-danger-outline"));
-  const parts = [title, id];
+  const parts = [title, id, node("p", "selection-detail small-text", `Loại tàu: ${vesselTypeText(vessel)}`), groupSelect(vessel)];
   if (failed) {
     const errorBox = node("div", "selection-error");
     errorBox.append(node("strong", "", "Lỗi thu thập (hệ thống)"));
@@ -894,12 +965,13 @@ function renderPanel() {
   const panel = $("sidebar-list");
   panel.replaceChildren();
   $("filter-bar").hidden = state.tab === "jobs";
+  $("group-bar").hidden = state.tab === "jobs";
   updateFilterCounts();
   if (state.tab === "jobs") { renderJobs(panel); return; }
   const query = $("search").value.trim();
   const list = baseVessels().filter(matchesFilter);
   list.sort((a, b) => (Date.parse(b.position_read_at) || 0) - (Date.parse(a.position_read_at) || 0));
-  $("list-count").textContent = `${list.length} tàu${query || state.filter !== "all" ? " khớp" : ""}`;
+  $("list-count").textContent = `${list.length} tàu${query || state.filter !== "all" || state.group !== "all" ? " khớp" : ""}`;
   if (!list.length) panel.append(node("p", "empty", "Không tìm thấy tàu trong danh sách."));
   for (const vessel of list) {
     const failed = isFetchFailed(vessel);
@@ -917,7 +989,7 @@ function renderPanel() {
     const second = node("div", "row");
     const coords = position(vessel);
     second.append(node("small", "coordinate", coords ? coords.map(n => n.toFixed(4)).join(", ") : "Chưa có tọa độ"), ageNode(vessel));
-    card.append(first, second);
+    card.append(first, second, node("div", "ship-type", vesselTypeText(vessel)));
     if (failed) {
       card.append(node("div", "fetch-error", `Lỗi hệ thống: ${formatAttemptReason(vessel.latest_attempt_error)}`));
     } else if (missing) {
@@ -1084,6 +1156,7 @@ $("lookup").addEventListener("click", () => {
 });
 document.querySelectorAll("[data-tab]").forEach(el => el.addEventListener("click", () => setTab(el.dataset.tab)));
 document.querySelectorAll("[data-filter]").forEach(el => el.addEventListener("click", () => setFilter(el.dataset.filter)));
+document.querySelectorAll("[data-group]").forEach(el => el.addEventListener("click", () => setGroup(el.dataset.group)));
 $("open-import").addEventListener("click", () => openImport());
 $("close-import").addEventListener("click", () => $("import-dialog").close());
 $("add-row").addEventListener("click", () => addImportRow());

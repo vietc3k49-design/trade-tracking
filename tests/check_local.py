@@ -44,6 +44,130 @@ def main():
     check_batch_v2414()
     check_unlimited_and_delete()
     check_map_config_and_name_backfill()
+    check_vessel_type()
+
+
+def check_vessel_type():
+    """Nhãn loại tàu: làm sạch, gom 4 nhóm, ghi khi nạp và gửi lại cho tiện ích."""
+    groups = {
+        "Container Ship": "container", "Bulk Carrier": "bulk", "Ore Carrier": "bulk",
+        "Self Discharging Bulk Carrier": "bulk", "Cargo Barge": "barge", "Pontoon": "barge",
+        "Container Barge": "barge", "Tank Barge": "barge",
+        "General Cargo Ship": "other", "Crude Oil Tanker": "other", "Tug": "other",
+        "Fishing": "other", None: "other", "": "other",
+    }
+    for label, expected in groups.items():
+        assert app.vessel_group(label) == expected, (label, app.vessel_group(label))
+    assert app.clean_vessel_type("  Bulk   Carrier ") == "Bulk Carrier"
+    assert app.clean_vessel_type("Ro-Ro/Passenger Ship") == "Ro-Ro/Passenger Ship"
+    for bad in (None, 5, "", "X", "Upgrade to unlock", "<b>Bulk</b>", "9 Bulk", "A" * 61):
+        assert app.clean_vessel_type(bad) is None, bad
+
+    with TemporaryDirectory(prefix="trade-tracking-type-") as tmp:
+        app.DB_PATH = Path(tmp) / "test.db"
+        conn = app.connect()
+        try:
+            app.upsert_vessel(conn, {"mmsi": "636017372", "name": "EN MAY", "shipid": "5210340", "tracking": True})
+            app.upsert_vessel(conn, {"mmsi": "567635000", "name": "RATTANADHEVI", "shipid": "414074", "tracking": True})
+            listed = {v["mmsi"]: v for v in app.tracking_list(conn)}
+            assert "vessel_type" in listed["636017372"] and listed["636017372"]["vessel_type"] is None
+
+            def run(idx, vessels):
+                at = f"2026-12-20T05:0{idx}:00+00:00"
+                rows = [{"status": "ok", "lat": 18.2 + idx / 100, "lon": 106.4, "position_read_at": at, **v}
+                        for v in vessels]
+                app.save_run(conn, {"run_id": f"run-type-{idx}", "collected_at": at, "vessels": rows},
+                             f"run-type-{idx}", at, app.timestamp(at))
+
+            def stored(mmsi):
+                return conn.execute("SELECT vessel_type FROM vessels WHERE mmsi=?", (mmsi,)).fetchone()["vessel_type"]
+
+            run(1, [{"mmsi": "636017372", "name": "EN MAY", "vessel_type": "Bulk Carrier"},
+                    {"mmsi": "567635000", "name": "RATTANADHEVI", "vessel_type": "General Cargo Ship"},
+                    {"mmsi": "353000111", "name": "TAU MOI", "vessel_type": "Container Ship"}])
+            assert stored("636017372") == "Bulk Carrier"
+            assert stored("567635000") == "General Cargo Ship"
+            assert stored("353000111") == "Container Ship"
+
+            # Bản ghi sau không có nhãn hoặc nhãn hỏng thì giữ nhãn cũ.
+            run(2, [{"mmsi": "636017372", "name": "EN MAY"},
+                    {"mmsi": "567635000", "name": "RATTANADHEVI", "vessel_type": "Upgrade to unlock"}])
+            assert stored("636017372") == "Bulk Carrier"
+            assert stored("567635000") == "General Cargo Ship"
+
+            latest = {v["mmsi"]: v for v in app.latest_vessels(conn, True)}
+            assert (latest["636017372"]["vessel_type"], latest["636017372"]["vessel_group"]) == ("Bulk Carrier", "bulk")
+            assert (latest["567635000"]["vessel_type"], latest["567635000"]["vessel_group"]) == ("General Cargo Ship", "other")
+            assert latest["353000111"]["vessel_group"] == "container"
+            assert app.tracking_list(conn)[0]["vessel_type"] in ("Bulk Carrier", "General Cargo Ship")
+
+            # Chỉnh nhóm bằng tay: ghi đè nhóm tự gom, giữ nguyên nhãn gốc, trả về tự gom được.
+            def grouped(mmsi):
+                v = next(x for x in app.latest_vessels(conn, True) if x["mmsi"] == mmsi)
+                return v["vessel_type"], v["vessel_group"], v["vessel_group_manual"]
+
+            assert grouped("567635000") == ("General Cargo Ship", "other", None)
+            with conn:
+                res = app.set_vessel_group(conn, "567635000", "barge")
+            assert res["vessel_group"] == "barge" and res["vessel_group_manual"] == "barge"
+            assert grouped("567635000") == ("General Cargo Ship", "barge", "barge")
+            # Lượt thu sau và upsert không xóa lựa chọn tay.
+            run(3, [{"mmsi": "567635000", "name": "RATTANADHEVI", "vessel_type": "General Cargo Ship"}])
+            app.upsert_vessel(conn, {"mmsi": "567635000", "name": "RATTANADHEVI", "tracking": True})
+            assert grouped("567635000") == ("General Cargo Ship", "barge", "barge")
+            with conn:
+                res = app.set_vessel_group(conn, "567635000", None)
+            assert res["vessel_group"] == "other" and res["vessel_group_manual"] is None
+            assert grouped("567635000") == ("General Cargo Ship", "other", None)
+            for bad_mmsi, bad_group, exc in (("abc", "bulk", ValueError), ("567635000", "tanker", ValueError),
+                                             ("567635000", "", ValueError), ("999999999", "bulk", LookupError)):
+                try:
+                    app.set_vessel_group(conn, bad_mmsi, bad_group)
+                except exc:
+                    pass
+                else:
+                    raise AssertionError((bad_mmsi, bad_group))
+        finally:
+            conn.close()
+
+        # DB tạo trước khi có cột nhóm chỉnh tay phải tự được nâng cấp, không mất dữ liệu.
+        app.DB_PATH = Path(tmp) / "old.db"
+        old = sqlite3.connect(app.DB_PATH)
+        old.execute("CREATE TABLE vessels (mmsi TEXT PRIMARY KEY, name TEXT, flag TEXT, vessel_type TEXT, "
+                    "length_m REAL, width_m REAL, shipid TEXT, note TEXT, "
+                    "tracking INTEGER NOT NULL DEFAULT 1, updated_at TEXT)")
+        old.execute("INSERT INTO vessels (mmsi, name, vessel_type) VALUES ('574401507', 'CAI MEP 20', 'Dry Cargo')")
+        old.commit()
+        old.close()
+        for _ in range(2):
+            conn = app.connect()
+            try:
+                row = conn.execute("SELECT name, vessel_type, vessel_group_manual FROM vessels").fetchone()
+                assert tuple(row) == ("CAI MEP 20", "Dry Cargo", None)
+            finally:
+                conn.close()
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), app.Handler) as srv:
+            base = f"http://127.0.0.1:{srv.server_port}"
+            thread = Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                status, body = _http_json(f"{base}/api/vessels/group", {"mmsi": "574401507", "group": "bulk"})
+                assert status == 200 and body["vessel_group"] == "bulk"
+                status, vessels = _http_json(f"{base}/api/vessels?all=1&view=ui")
+                assert [(v["vessel_type"], v["vessel_group"], v["vessel_group_manual"]) for v in vessels] == [
+                    ("Dry Cargo", "bulk", "bulk")]
+                status, _, _ = _http_raw(f"{base}/api/vessels/group", payload={"mmsi": "574401507", "group": "x"})
+                assert status == 400
+                status, _, _ = _http_raw(f"{base}/api/vessels/group", payload={"mmsi": "999999999", "group": "bulk"})
+                assert status == 404
+                status, body = _http_json(f"{base}/api/vessels/group", {"mmsi": "574401507", "group": None})
+                assert status == 200 and body["vessel_group"] == "other" and body["vessel_group_manual"] is None
+            finally:
+                srv.shutdown()
+                thread.join()
+    print("OK: vessel type label stored, kept, grouped into 4 groups and returned to the extension")
+    print("OK: manual vessel group override, reset, old-DB upgrade and /api/vessels/group verified")
 
 
 def _http_json(url, payload=None, token=None):
@@ -288,6 +412,7 @@ def check_batch_v2414():
         "mmsi", "name", "shipid", "lat", "lon", "tracking",
         "ais_position_epoch_ms", "position_read_at", "last_fetch_failed",
         "latest_attempt_status", "latest_attempt_error", "latest_attempt_at",
+        "vessel_type", "vessel_group", "vessel_group_manual",
     }
     with TemporaryDirectory(prefix="trade-tracking-v2414-") as tmp:
         app.DB_PATH = Path(tmp) / "test.db"

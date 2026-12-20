@@ -2,6 +2,60 @@
 
 Cập nhật ngày 20/12/2026 theo giờ Việt Nam. Thư mục làm việc là `C:\trade-tracking`.
 
+## Phân loại tàu 4 nhóm kèm nhãn gốc, v2.5.0, ngày 20/12/2026
+
+- Quyết định của người dùng (theo yêu cầu sếp và khách): chỉ phân 4 nhóm **Container, Tàu rời, Sà lan,
+  Others**; tàu nào cũng phải hiện kèm nhãn nguyên văn đọc được trên MarineTraffic. "Tàu rời" hiểu là
+  hàng rời khô (`Bulk Carrier`); tàu dầu/tàu bồn nằm ở Others với nhãn `... Tanker`. Còn mở: chưa hỏi lại
+  sếp xem có muốn gộp tàu dầu vào "tàu rời" không.
+- Đo thật trên MarineTraffic (trình duyệt trong ứng dụng, tab hiển thị, tàu `EN MAY` shipid `5210340`):
+  bảng tàu trên bản đồ nằm trong **shadow DOM mở** của một `div`, nên `document.body.innerText` không thấy;
+  phần đầu bảng là `tên / nhãn loại tàu / IMO / MMSI`. Trang hồ sơ `/en/ais/details/ships/shipid:<id>` có
+  dòng công khai `Vessel type` (cạnh `Vessel category` và `Vessel subtype`) trong `body.innerText`.
+- Tiện ích `2.5.0`: tệp mới `vessel-type.js` (`cleanVesselType`, `parsePanelVesselType`);
+  `readVisibleMarker(..., wantPanel)` trả `panelText`; `stablePosition` chờ bảng tàu thêm tối đa 3 giây sau
+  khi tọa độ ổn định; `fetchPublicDetails(..., requireType)` đọc `Vessel type`. Chỉ đọc nhãn khi server gửi
+  khóa `vessel_type` rỗng cho tàu đó; nhãn chỉ nhận khi MMSI trong bảng khớp. Hồ sơ dự phòng cho nhãn mở
+  tối đa một lần mỗi 6 giờ cho mỗi tàu (bộ nhớ service worker). JSON thêm khóa `vessel_type` khi đọc được.
+- Server (`app.py`): `clean_vessel_type`, `vessel_group` (xét `barge|pontoon` trước, rồi `container`, rồi
+  `bulk|ore carrier`, còn lại `other`; tính lúc đọc, không lưu); `save_run` ghi nhãn cho cả tàu đã có và giữ
+  nhãn cũ khi bản ghi mới thiếu nhãn; `/api/danh-sach`, lượt định kỳ và việc lấy vị trí gửi kèm `vessel_type`;
+  `/api/vessels` thêm `vessel_type`, `vessel_group` (`UI_VESSEL_FIELDS` thành 14 trường). Không đổi schema.
+- Giao diện: hàng lọc `#group-bar` (Mọi loại, Container, Tàu rời, Sà lan, Others), dòng `Nhóm · nhãn gốc`
+  ở từng tàu và ở thẻ tàu đang chọn; tàu chưa có nhãn hiện `Others · chưa có nhãn`.
+- Đã kiểm tra: `node --test tests/cycle.test.cjs tests/marker.test.cjs tests/search.test.cjs tests/classify.test.cjs`
+  đạt 63/63; `python -B tests/check_local.py` đạt (thêm `check_vessel_type`); giao diện xem trên DB tạm cổng
+  8772 với 6 tàu mẫu hiện đúng nhóm, nhãn và số đếm.
+- Chạy thật trên Chrome: server cổng 8770 khởi động lại lúc 12:28 (lệnh cũ, qua cấu hình `ais-hub` trong
+  `.claude/launch.json`), người dùng tải lại tiện ích. Lượt `run-2026-12-20-123251-626` (12:30:03 → 12:32:51,
+  2 phút 48 giây, không chậm hơn lượt thường) đạt 98/100 OK và thu nhãn cho đủ 98 tàu OK ngay trong một lượt;
+  2 tàu không nhãn là 2 ca lỗi cũ `NGO QUYEN` và `VIFISH 24`. Chưa xác định nhãn đến từ bảng tàu hay trang hồ sơ.
+- Nhãn thật của 100 tàu: Unspecified Vessel 16, Passenger 10, Dredging Vessel 9, Dry Cargo 8, Multi Purpose
+  Offshore Vessel 8, Tanker 7, Tug 6, Pilot Vessel 4, General Cargo Ship 4, High-Speed Craft 4, Fishing 3,
+  Bulk Carrier 2, Container Ship 2, Oil Chemical Tanker 2, Tug Supply Vessel 2, còn lại mỗi nhãn 1.
+  Gom nhóm: Others 93, Sà lan 3, Tàu rời 2 (`AN PHU OCEAN`, `NASICO EAGLE`), Container 2 (`BIENDONG MARINER`,
+  `HAIAN IRIS`). `P1 LUOI 82 B12 75` giữ nhãn cũ `Multipurpose / Service` có sẵn trong DB nên không được đọc lại.
+- Đối chiếu 3 tàu Others trên trang hồ sơ thật (`CAI MEP 20`, `DUONG DONG 09`, `49-100TRAN+100THANG`): nhãn đã
+  lưu khớp MarineTraffic. Với `Dry Cargo` và `Tanker`, trang ghi `Vessel type: Unspecified`, tức MarineTraffic
+  chỉ biết nhóm lớn; nhãn trên bảng tàu là thứ cụ thể nhất họ có. Others nhiều là do danh sách (~72 tàu không
+  phải tàu hàng) và do nguồn ghi chung chung, không phải đọc sai.
+- Chỉnh nhóm bằng tay (theo yêu cầu người dùng, cùng ngày): cột mới `vessels.vessel_group_manual` (null = tự gom;
+  `connect()` tự `ALTER TABLE` cho DB cũ), `POST /api/vessels/group {mmsi, group}` với `group` thuộc
+  `container|bulk|barge|other` hoặc `null`; `/api/vessels` trả thêm `vessel_group_manual` (`UI_VESSEL_FIELDS` 15
+  trường). Thẻ tàu đang chọn có ô chọn **Nhóm**; tàu chỉnh tay hiện `Sà lan (chỉnh tay) · <nhãn gốc>`. Lượt thu
+  và `upsert_vessel` không xóa lựa chọn tay; xóa tàu thì mất. Đã kiểm tra: `check_local.py` đạt (thêm chỉnh tay,
+  trả về tự gom, nâng cấp DB cũ, HTTP 200/400/404), 63/63 test Node, thử ô chọn trên DB tạm cổng 8772.
+- Còn mở về bảng gom: 3 tàu vào nhóm Sà lan đều không phải sà lan chở hàng — `PTSC GUARDIAN` (`Barge Carrier`,
+  tàu chở sà lan), `HOANG SA` (`Crane Barge`), `TRUONG SA` (`Pipe Laying Barge`). 8 tàu `Dry Cargo` là nhãn
+  chung của MarineTraffic, có thể gồm tàu rời hoặc tàu hàng tổng hợp. Chờ người dùng quyết định.
+
+## Timeout tải trang 30 giây ngày 20/12/2026
+
+- Theo yêu cầu người dùng, `LOAD_TIMEOUT_MS` trong `chrome-extension-tau/background.js` tăng từ 15000 lên 30000
+  (phiên bản manifest giữ 2.4.16). `tests/cycle.test.cjs` và README tiện ích đã đổi theo. Đã kiểm tra:
+  58/58 test Node và `tests/check_local.py` đạt. Chrome hồ sơ `Profile 2` nạp tiện ích trực tiếp từ
+  `H:\trade-tracking\chrome-extension-tau`. Còn mở: chưa xác minh chạy thật sau khi tải lại tiện ích.
+
 ## Lịch server và khôi phục JSON từ Downloads ngày 20/12/2026
 
 - Xác minh chạy thật trên Chrome với bản v2.4.13 ngày 20/12/2026:

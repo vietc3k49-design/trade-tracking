@@ -42,6 +42,18 @@ test("reads the public details table only for the requested shipid", () => {
   assert.equal(result.ageLabel, "6 mins ago");
   const other = vm.runInNewContext(source + '\nreadPublicVesselDetails(686513, [])', {document, location});
   assert.equal(other.mmsi, undefined);
+  assert.equal(result.vesselType, null);
+});
+
+test("reads the public Vessel type row, not the category or subtype rows", () => {
+  // Mẫu đo thật trên trang hồ sơ MarineTraffic ngày 20/12/2026.
+  const body = "EN MAY\nBulk Carrier\nIMO: 9789829\nMMSI\n636017372\nCall sign\nD5KO9\n" +
+    "Vessel category\nDry Cargo\nVessel type\nBulk Carrier\nVessel subtype\nSelf Discharging\nService Status\nUpgrade to unlock";
+  const document = {title: "MarineTraffic", body: {innerText: body}, querySelectorAll: () => []};
+  const location = {pathname: "/en/ais/details/ships/shipid:5210340"};
+  const result = vm.runInNewContext(source + '\nreadPublicVesselDetails(5210340, [])', {document, location});
+  assert.equal(result.mmsi, "636017372");
+  assert.equal(result.vesselType, "Bulk Carrier");
 });
 
 test("verifies the exact name search result against the public profile MMSI", async () => {

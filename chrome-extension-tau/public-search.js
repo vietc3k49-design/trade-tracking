@@ -153,7 +153,8 @@ function readPublicVesselDetails(shipid, blockMarkers) {
     tr.getClientRects().length && /^position received$/i.test(tr.cells[0]?.innerText.trim()));
   const ageLabel = row?.cells[1]?.innerText.trim() ||
     body.match(/\bposition received\s*:?\s*([^\n]+?\bago\b|just now)/i)?.[1] || null;
-  return {mmsi, ageLabel, name};
+  const vesselType = body.match(/^Vessel type[\t ]*(?::[\t ]*|\r?\n)[\t ]*([^\r\n]+)/im)?.[1]?.trim() || null;
+  return {mmsi, ageLabel, name, vesselType};
 }
 
 function parsePublicAge(label) {
@@ -165,7 +166,7 @@ function parsePublicAge(label) {
     sum + Number(value) * {d: 86400, h: 3600, m: 60, s: 1}[unit[0].toLowerCase()], 0) : null;
 }
 
-async function fetchPublicDetails(shipid, requireAge, requireName = false) {
+async function fetchPublicDetails(shipid, requireAge, requireName = false, requireType = false) {
   let tabId;
   try {
     tabId = await openMapTab(`https://www.marinetraffic.com/en/ais/details/ships/shipid:${shipid}`);
@@ -183,8 +184,10 @@ async function fetchPublicDetails(shipid, requireAge, requireName = false) {
       }
       if (result?.mmsi) {
         const age = parsePublicAge(result.ageLabel);
-        identity = {mmsi: result.mmsi, name: result.name, age, readAt: new Date().toISOString()};
-        if ((!requireName || result.name) && (age !== null || !requireAge)) return identity;
+        const vesselType = requireType ? cleanVesselType(result.vesselType) : null;
+        identity = {mmsi: result.mmsi, name: result.name, age, readAt: new Date().toISOString(), vesselType};
+        if ((!requireName || result.name) && (age !== null || !requireAge) &&
+            (!requireType || vesselType)) return identity;
       }
       await sleep(350);
     }

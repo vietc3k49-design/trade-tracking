@@ -16,7 +16,9 @@ MEMORY.md với ngày, quyết định, kết quả đã xác minh và phần c�
 
 ## Phạm vi đã chốt
 
-- Miễn phí. 100 tàu mỗi giờ. Chỉ thu thập tọa độ, tên, MMSI và shipid.
+- Miễn phí. 100 tàu mỗi giờ. Chỉ thu thập tọa độ, tên, MMSI, shipid và nhãn loại tàu
+  công khai (từ 20/12/2026, ví dụ `Bulk Carrier`). Lưu nguyên văn nhãn vào `vessel_type`;
+  server gom về 4 nhóm `container`, `bulk`, `barge`, `other` và luôn hiện kèm nhãn gốc.
   Bảo toàn hợp đồng trigger, JSON ingest và các trường cũ có giá trị null.
 - Dùng Chrome chính, đọc hình học dấu tàu công khai. Không đăng nhập MarineTraffic,
   mua gói, đọc trường khóa, dùng proxy, giả fingerprint, vượt Cloudflare hoặc CAPTCHA.

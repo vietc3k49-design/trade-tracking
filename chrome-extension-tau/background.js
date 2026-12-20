@@ -1,6 +1,6 @@
 // Chỉ lấy vị trí của dấu tàu đang hiển thị trên bản đồ.
 // Giữ nguyên dữ liệu định danh từ danh sách, không đọc các trường trả phí.
-importScripts("danh-sach-fallback.js", "map-marker.js", "public-search.js");
+importScripts("danh-sach-fallback.js", "vessel-type.js", "map-marker.js", "public-search.js");
 
 const SERVER = "http://127.0.0.1:8770";
 const LOCAL_ORIGIN = "http://127.0.0.1:8770/";
@@ -20,12 +20,17 @@ const SOURCE_MISSING_ERRORS = new Set([
   "sai MMSI tren ban do",
 ]);
 const MAX_PARALLEL = 5;
-const LOAD_TIMEOUT_MS = 15000;
+const LOAD_TIMEOUT_MS = 30000;
 const SCRIPT_TIMEOUT_MS = 10000;
 const POPUP_STORAGE_TIMEOUT_MS = 1500;
 const DOWNLOAD_TIMEOUT_MS = 10000;
 const MAX_RECENT_ERRORS = 5;
 const MAX_ERROR_LEN = 160;
+// Nhãn loại tàu: chờ thêm bảng tàu tối đa 3 giây, và mỗi tàu chỉ mở trang hồ sơ
+// dự phòng một lần trong 6 giờ nếu vẫn chưa đọc được nhãn.
+const TYPE_PANEL_WAIT_MS = 3000;
+const TYPE_DETAILS_RETRY_MS = 6 * 3600 * 1000;
+const typeDetailsTried = new Map();
 let running = false;
 let cancelRequested = false;
 let blockDetected = false;
@@ -264,7 +269,9 @@ async function loadVessels() {
       const list = Array.isArray(data) ? data : data.vessels;
       if (Array.isArray(list)) return list.map((v) => ({
         mmsi: String(v.mmsi), name: v.name || "",
-        shipid: v.shipid ? Number(v.shipid) : null}));
+        shipid: v.shipid ? Number(v.shipid) : null,
+        // Chỉ server mới biết tàu nào còn thiếu nhãn; thiếu khóa thì không đọc nhãn.
+        ...(Object.hasOwn(v, "vessel_type") ? {vessel_type: v.vessel_type || null} : {})}));
     }
   } catch (e) { /* dung fallback nhung san */ }
   return FALLBACK_VESSELS;
@@ -429,13 +436,14 @@ function stopReason() {
   return cancelRequested ? "da dung boi nguoi dung" : blockDetected ? "dung do bi chan" : "";
 }
 
-async function stablePosition(tabId, v) {
+async function stablePosition(tabId, v, wantType = false) {
   // Một hạn chung kể cả khi executeScript bị treo hoặc dấu tàu xuất hiện trễ.
   const deadline = Date.now() + SCRIPT_TIMEOUT_MS;
   let prev = null, error = "dau tau chua on dinh";
+  let stable = null, typeWaitUntil = 0;
   while (Date.now() < deadline && !stopReason()) {
     const [{result: pos} = {}] = await withTimeout(chrome.scripting.executeScript({
-      target: {tabId}, world: "MAIN", func: readVisibleMarker, args: [v.shipid, BLOCK_MARKERS],
+      target: {tabId}, world: "MAIN", func: readVisibleMarker, args: [v.shipid, BLOCK_MARKERS, wantType],
     }), Math.max(1, deadline - Date.now()), "marker");
 
     if (pos?.error === "blocked") {
@@ -449,9 +457,15 @@ async function stablePosition(tabId, v) {
     if (pos?.shipid === v.shipid && Number.isFinite(pos.lat) && Number.isFinite(pos.lon) &&
         Math.abs(pos.lat) <= 90 && Math.abs(pos.lon) <= 180) {
       if (prev && pos.lat === prev.lat && pos.lon === prev.lon) {
-        return {lat: Math.round(pos.lat * 1e4) / 1e4, lon: Math.round(pos.lon * 1e4) / 1e4,
+        stable = {lat: Math.round(pos.lat * 1e4) / 1e4, lon: Math.round(pos.lon * 1e4) / 1e4,
           position_read_at: new Date().toISOString(),
           ais_age_seconds_at_read: parsePublicAge(pos.ageLabel ?? prev.ageLabel)};
+        if (!wantType) return stable;
+        // Tọa độ đã ổn định; chỉ chờ thêm một lúc ngắn cho bảng tàu hiện nhãn loại tàu.
+        const vesselType = parsePanelVesselType(pos.panelText, v.mmsi);
+        if (vesselType) return {...stable, vessel_type: vesselType};
+        typeWaitUntil ||= Date.now() + TYPE_PANEL_WAIT_MS;
+        if (Date.now() >= typeWaitUntil) return stable;
       }
       prev = pos;
       error = "dau tau chua on dinh";
@@ -462,6 +476,7 @@ async function stablePosition(tabId, v) {
     const remaining = deadline - Date.now();
     if (remaining > 0) await sleep(Math.min(450, remaining));
   }
+  if (stable && !stopReason()) return stable;
   return {error: stopReason() || (SOURCE_MISSING_ERRORS.has(error) ? error : "timeout: " + error)};
 }
 
@@ -488,22 +503,32 @@ async function crawlOne(v, lane = "scheduled") {
   if (stopReason()) return {...rec, error: stopReason()};
   if (!Number.isSafeInteger(v.shipid) || v.shipid <= 0) return {...rec, error: "chua co shipid"};
   const url = "https://www.marinetraffic.com/en/ais/home/zoom:17/shipid:" + v.shipid;
+  // Loại tàu gần như không đổi: chỉ đọc khi server báo tàu này chưa có nhãn.
+  const needType = Object.hasOwn(v, "vessel_type") && !v.vessel_type;
   const tabId = await openMapTab(url, lane);
   let pos;
   try {
     if (stopReason()) return {...rec, error: stopReason()};
     await waitTabLoaded(tabId);
-    pos = await stablePosition(tabId, v);
+    pos = await stablePosition(tabId, v, needType);
   } finally {
     await closeTab(tabId);
   }
   if (pos.error) return {...rec, error: pos.error};
   const needAge = pos.ais_age_seconds_at_read === null;
   const needName = !hasRealVesselName(v.name, v.mmsi);
-  if ((needAge || needName) && !stopReason()) {
+  // Bảng tàu trên bản đồ chưa cho nhãn thì đọc dòng "Vessel type" ở hồ sơ công khai,
+  // nhưng không mở riêng trang hồ sơ cho cùng một tàu quá một lần mỗi 6 giờ.
+  const missingType = needType && !pos.vessel_type;
+  const typeDetailsDue = missingType &&
+    Date.now() - (typeDetailsTried.get(v.shipid) || 0) >= TYPE_DETAILS_RETRY_MS;
+  if ((needAge || needName || typeDetailsDue) && !stopReason()) {
     try {
-      const details = await withDetailsLane(v.shipid, lane, () => fetchPublicDetails(v.shipid, needAge, needName));
+      if (missingType) typeDetailsTried.set(v.shipid, Date.now());
+      const details = await withDetailsLane(v.shipid, lane,
+        () => fetchPublicDetails(v.shipid, needAge, needName, missingType));
       if (v.mmsi && details && details.mmsi !== String(v.mmsi)) return {...rec, error: "sai MMSI tren ho so tau"};
+      if (missingType && details?.vesselType) pos.vessel_type = details.vesselType;
       if (needAge && details?.age != null) {
         pos.ais_age_seconds_at_read = details.age;
         pos.ais_age_read_at = details.readAt;

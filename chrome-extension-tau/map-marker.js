@@ -1,6 +1,6 @@
 // Hàm này chạy độc lập trong trang (MAIN). Chỉ dùng DOM và API công khai
 // của Leaflet cho đúng dấu tàu đang hiển thị. Không đọc dữ liệu của tàu khác.
-function readVisibleMarker(shipid, blockMarkers) {
+function readVisibleMarker(shipid, blockMarkers, wantPanel = false) {
   const text = document.body?.innerText || "";
   const header = (document.title + "\n" + text.slice(0, 1500)).toLowerCase();
   if (blockMarkers.some(k => header.includes(k))) return {error: "blocked"};
@@ -57,5 +57,17 @@ function readVisibleMarker(shipid, blockMarkers) {
   const panelAge = mmsi && /\blatest AIS information\b/i.test(text) &&
     text.match(/\bAIS\s+(?:terrestrial|satellite)\s+([^\n]+?\bago\b|just now)/i)?.[1];
   const ageLabel = tooltip.match(/position received\s*:\s*([^\n]+)/i)?.[1] || panelAge || null;
-  return {shipid, mmsi, lat: pos.lat, lon: pos.lng, ageLabel};
+  // Bảng tàu công khai nằm trong shadow DOM mở nên body.innerText không thấy.
+  // Chỉ trả phần đầu bảng (tên, nhãn loại tàu, IMO/MMSI) khi được yêu cầu.
+  let panelText = null;
+  if (wantPanel) {
+    for (const host of document.querySelectorAll?.("div") || []) {
+      const shadow = host.shadowRoot;
+      if (!shadow?.querySelector("h1")) continue;
+      const inner = [...shadow.children].filter(el => !/^(?:STYLE|LINK|SCRIPT)$/.test(el.tagName))
+        .map(el => el.innerText || "").join("\n");
+      if (/\bMMSI\s*:?\s*\d{9}\b/.test(inner)) { panelText = inner.slice(0, 400); break; }
+    }
+  }
+  return {shipid, mmsi, lat: pos.lat, lon: pos.lng, ageLabel, panelText};
 }

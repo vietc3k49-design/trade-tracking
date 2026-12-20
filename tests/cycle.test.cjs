@@ -76,7 +76,7 @@ function fixture(o={}) {
    assert.equal(url,'http://127.0.0.1:8770/api/ingest'); assert.equal(opts.method,'POST');st.posts++;st.payload=JSON.parse(opts.body);return {ok:!o.offline}
  }
  const ctx=vm.createContext({chrome,fetch,console:{log(){},warn:console.warn},AbortController,AbortSignal,clearTimeout,
-   setTimeout:(f,ms)=>setTimeout(f,(o.firstLoad||o.onGet)&&ms===15000?1000:ms>4000?50:1),
+   setTimeout:(f,ms)=>setTimeout(f,(o.firstLoad||o.onGet)&&ms===30000?1000:ms>4000?50:1),
    setInterval:f=>{const id=++nextInterval;intervals.set(id,f);return id;},clearInterval:id=>intervals.delete(id),
    importScripts:(...names)=>names.forEach(n=>vm.runInContext(src(n),ctx))});
  vm.runInContext(src("background.js").replace("SCRIPT_TIMEOUT_MS = 10000","SCRIPT_TIMEOUT_MS = 50"),ctx);
@@ -542,4 +542,43 @@ test('crawlOne backfills missing vessel names via fetchPublicDetails and skips n
  assert.equal(ageRec.name,'P1');
  assert.equal(ageRec.ais_age_seconds_at_read,90);
  assert.deepEqual(ageCalls,[{shipid:6659092,requireAge:true,requireName:false}]);
+});
+test('crawlOne reads the vessel type only when the server marks it missing, panel first then one profile fallback', {timeout:3000}, async()=>{
+ const panel='EN MAY\nBulk Carrier\nIMO 9789829\nMMSI 636017372\nCall Sign D5KO9';
+ const vessel={mmsi:'636017372',name:'EN MAY',shipid:5210340};
+ const details=[];
+ const stub=(s,vesselType)=>{s.ctx.fetchPublicDetails=async(...args)=>{details.push(args);return {mmsi:'636017372',name:'EN MAY',age:60,readAt:'2026-12-20T03:00:00.000Z',vesselType};};return s;};
+
+ // Server cũ hoặc tàu đã có nhãn: không đọc bảng tàu, không mở hồ sơ, không thêm khóa.
+ const plain=stub(fixture({sample:v=>({...v,panelText:panel})}),'Bulk Carrier');
+ const noKey=await plain.ctx.crawlOne(vessel);
+ assert.equal(noKey.status,'ok');
+ assert.equal('vessel_type' in noKey,false);
+ const known=await plain.ctx.crawlOne({...vessel,vessel_type:'Bulk Carrier'});
+ assert.equal('vessel_type' in known,false);
+ assert.equal(details.length,0);
+
+ // Thiếu nhãn và bảng tàu có nhãn đúng MMSI: lấy ngay trên tab bản đồ.
+ const fromPanel=await plain.ctx.crawlOne({...vessel,vessel_type:null});
+ assert.equal(fromPanel.vessel_type,'Bulk Carrier');
+ assert.equal(fromPanel.lat,17.8425);
+ assert.equal(details.length,0);
+
+ // Bảng tàu của tàu khác: giữ tọa độ, đọc nhãn từ hồ sơ công khai.
+ const other=stub(fixture({sample:v=>({...v,panelText:panel.replace('636017372','111111111')})}),'Bulk Carrier');
+ const fromDetails=await other.ctx.crawlOne({...vessel,vessel_type:null});
+ assert.equal(fromDetails.status,'ok');
+ assert.equal(fromDetails.vessel_type,'Bulk Carrier');
+ assert.deepEqual(details,[[5210340,false,false,true]]);
+
+ // Hồ sơ cũng không có nhãn: vẫn trả tọa độ và không mở hồ sơ lần hai cho cùng tàu.
+ details.length=0;
+ const blank=stub(fixture({}),null);
+ const first=await blank.ctx.crawlOne({...vessel,vessel_type:null});
+ const second=await blank.ctx.crawlOne({...vessel,vessel_type:null});
+ assert.equal(first.status,'ok');
+ assert.equal('vessel_type' in first,false);
+ assert.equal(second.status,'ok');
+ assert.equal(details.length,1);
+ assert.equal(blank.active.size,0);
 });

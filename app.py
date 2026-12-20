@@ -55,6 +55,7 @@ UI_VESSEL_FIELDS = (
     "mmsi", "name", "shipid", "lat", "lon", "tracking",
     "ais_position_epoch_ms", "position_read_at", "last_fetch_failed",
     "latest_attempt_status", "latest_attempt_error", "latest_attempt_at",
+    "vessel_type", "vessel_group", "vessel_group_manual",
 )
 
 WAKE_CONDITION = threading.Condition()
@@ -92,7 +93,8 @@ CREATE TABLE IF NOT EXISTS vessels (
     length_m REAL, width_m REAL,
     shipid TEXT, note TEXT,
     tracking INTEGER NOT NULL DEFAULT 1,
-    updated_at TEXT
+    updated_at TEXT,
+    vessel_group_manual TEXT
 );
 CREATE TABLE IF NOT EXISTS deleted_vessels (
     mmsi TEXT PRIMARY KEY,
@@ -144,6 +146,12 @@ def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
+    # DB tạo trước 20/12/2026 chưa có cột nhóm chỉnh tay.
+    if "vessel_group_manual" not in {row[1] for row in conn.execute("PRAGMA table_info(vessels)")}:
+        try:
+            conn.execute("ALTER TABLE vessels ADD COLUMN vessel_group_manual TEXT")
+        except sqlite3.OperationalError:
+            pass  # Kết nối khác vừa thêm cột này.
     return conn
 
 
@@ -228,6 +236,55 @@ def is_real_vessel_name(name, mmsi) -> bool:
     if PLACEHOLDER_VESSEL_NAME_RE.fullmatch(cleaned):
         return False
     return True
+
+
+VESSEL_TYPE_RE = re.compile(r"[A-Za-z][A-Za-z0-9 /&().,'+-]*")
+
+
+def clean_vessel_type(value):
+    """Nhãn loại tàu nguyên văn từ MarineTraffic (đồng bộ với vessel-type.js)."""
+    if not isinstance(value, str):
+        return None
+    text = " ".join(value.split())
+    if not 2 <= len(text) <= 60 or not VESSEL_TYPE_RE.fullmatch(text):
+        return None
+    if re.search(r"\b(?:upgrade|unlock)\b", text, re.IGNORECASE):
+        return None
+    return text
+
+
+def vessel_group(label) -> str:
+    """Gom nhãn MarineTraffic về 4 nhóm: barge, container, bulk, other.
+
+    Tính lúc đọc để sửa bảng gom là áp dụng ngay cho dữ liệu cũ. Sà lan xét trước
+    để nhãn kiểu "Container Barge" vào đúng nhóm sà lan.
+    """
+    text = (label or "").lower()
+    if re.search(r"\b(?:barge|pontoon)\b", text):
+        return "barge"
+    if "container" in text:
+        return "container"
+    if re.search(r"\bbulk\b|\bore carrier\b", text):
+        return "bulk"
+    return "other"
+
+
+VESSEL_GROUPS = ("container", "bulk", "barge", "other")
+
+
+def set_vessel_group(conn: sqlite3.Connection, mmsi, group) -> dict:
+    """Người dùng tự chọn nhóm cho một tàu; None trả về chế độ tự gom theo nhãn."""
+    if not isinstance(mmsi, str) or not re.fullmatch(r"[0-9]{9}", mmsi):
+        raise ValueError("MMSI khong hop le.")
+    if group is not None and group not in VESSEL_GROUPS:
+        raise ValueError("Nhóm tàu không hợp lệ.")
+    row = conn.execute("SELECT vessel_type FROM vessels WHERE mmsi = ?", (mmsi,)).fetchone()
+    if not row:
+        raise LookupError("Không tìm thấy tàu")
+    conn.execute("UPDATE vessels SET vessel_group_manual = ?, updated_at = ? WHERE mmsi = ?",
+                 (group, now_iso(), mmsi))
+    return {"ok": True, "mmsi": mmsi, "vessel_group_manual": group,
+            "vessel_group": group or vessel_group(row["vessel_type"])}
 
 
 def upsert_vessel(conn: sqlite3.Connection, v: dict) -> None:
@@ -386,13 +443,19 @@ def save_run(conn, payload, run_id, collected_at, collected_stamp):
         mmsi = str(v["mmsi"])
         if mmsi in deleted:
             continue
-        existing_vessel = conn.execute("SELECT name FROM vessels WHERE mmsi = ?", (mmsi,)).fetchone()
+        existing_vessel = conn.execute("SELECT name, vessel_type FROM vessels WHERE mmsi = ?", (mmsi,)).fetchone()
+        type_label = clean_vessel_type(v.get("vessel_type"))
         if not existing_vessel:
-            upsert_vessel(conn, {**v, "tracking": False})
+            upsert_vessel(conn, {**v, "vessel_type": type_label, "type": None, "tracking": False})
         elif not is_real_vessel_name(existing_vessel["name"], mmsi) and is_real_vessel_name(v.get("name"), mmsi):
             conn.execute(
                 "UPDATE vessels SET name = ?, updated_at = ? WHERE mmsi = ?",
                 (v["name"].strip(), now_iso(), mmsi),
+            )
+        if existing_vessel and type_label and type_label != existing_vessel["vessel_type"]:
+            conn.execute(
+                "UPDATE vessels SET vessel_type = ?, updated_at = ? WHERE mmsi = ?",
+                (type_label, now_iso(), mmsi),
             )
         status = v.get("status", "ok")
         if status == "ok" and not valid_coordinates(v):
@@ -644,13 +707,16 @@ def latest_vessels(conn: sqlite3.Connection, include_untracked=False) -> list[di
         d["ais_position_epoch_ms"] = round(estimated * 1000) if estimated is not None else None
         d["ais_age_hours"] = max(0, (time.time() - estimated) / 3600) if estimated is not None else None
         d["last_fetch_failed"] = bool(d["latest_attempt_status"] and d["latest_attempt_status"] != "ok")
+        manual = d.get("vessel_group_manual")
+        d["vessel_group_manual"] = manual if manual in VESSEL_GROUPS else None
+        d["vessel_group"] = d["vessel_group_manual"] or vessel_group(d.get("vessel_type"))
         out.append(d)
     return out
 
 
 def tracking_list(conn):
     rows = {r["mmsi"]: dict(r) for r in conn.execute(
-        "SELECT mmsi, name, shipid FROM vessels WHERE tracking = 1 ORDER BY rowid",
+        "SELECT mmsi, name, shipid, vessel_type FROM vessels WHERE tracking = 1 ORDER BY rowid",
     )}
     first = [rows.pop(v["mmsi"]) for v in parse_vessels_txt() if v["mmsi"] in rows]
     return first + list(rows.values())
@@ -882,7 +948,7 @@ def claim_jobs(conn, allow_scheduled=False, interrupted=None, priority_only=Fals
     for row in rows:
         job = describe_job(row)
         if job["kind"] == "position":
-            vessel = conn.execute("SELECT mmsi,name,shipid FROM vessels WHERE mmsi=?", (row["target"],)).fetchone()
+            vessel = conn.execute("SELECT mmsi,name,shipid,vessel_type FROM vessels WHERE mmsi=?", (row["target"],)).fetchone()
             job["vessel"] = dict(vessel)
         elif job["kind"] == "scheduled":
             job.update(vessels=tracking_list(conn), claimed_at=now)
@@ -1200,6 +1266,8 @@ class Handler(BaseHTTPRequestHandler):
             return {"ok": True, "mmsi": mmsi, "tracking": tracking}
         if path == "/api/vessels/delete":
             return delete_vessel(conn, payload.get("mmsi"))
+        if path == "/api/vessels/group":
+            return set_vessel_group(conn, payload.get("mmsi"), payload.get("group"))
         if path == "/api/jobs/position":
             mmsis = payload.get("mmsis")
             if not isinstance(mmsis, list) or not 1 <= len(mmsis) <= IMPORT_BATCH_LIMIT:
