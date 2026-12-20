@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8">
+<style>body{font-family:system-ui,sans-serif;width:280px;padding:12px}
+button{display:block;width:100%;margin:6px 0;padding:8px;cursor:pointer}
+#state{white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow-y:auto;font-size:13px;background:#f4f4f4;padding:8px;border-radius:6px}
+input{width:100%;box-sizing:border-box;padding:6px}</style></head>
+<body>
+<h3>Theo dõi tàu</h3>
+<button id="test4">Chạy ngay: test 4 tàu đầu</button>
+<button id="all">Chạy ngay: toàn bộ danh sách</button>
+<button id="stop">Dừng chu kỳ đang chạy</button>
+<div id="state">Đang đọc trạng thái…</div>
+<details><summary>Thiết lập Muse</summary>
+<label style="display:block;font-size:13px;margin:8px 0">
+<input type="checkbox" id="museMode" style="width:auto">
+Muse kích hoạt qua GitHub</label>
+<p style="font-size:12px">GitHub token read-only (fine-grained, chỉ Contents: Read
+trên repo trade-tracking) để đọc trigger:</p>
+<input id="ghToken" type="password" placeholder="github_pat_...">
+<button id="saveGh">Lưu GitHub token</button>
+</details>
+<p style="font-size:12px">Token của server local (nếu đã đặt):</p>
+<input id="token" type="password" placeholder="Để trống nếu chưa đặt">
+<button id="save">Lưu token</button>
+<script src="popup.js"></script>
+</body></html>

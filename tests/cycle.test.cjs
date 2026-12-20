@@ -1,0 +1,545 @@
+const fs = require('node:fs'), path=require('node:path'), vm=require('node:vm'), assert=require('node:assert/strict'),test=require('node:test');
+const base=process.argv[2]||path.join(__dirname,"..","chrome-extension-tau");
+const src=f=>fs.readFileSync(path.join(base,f),'utf8');
+const tick=ms=>new Promise(r=>setTimeout(r,ms));
+const event=()=>{const listeners=new Set();return {listeners,addListener(f){listeners.add(f)}, removeListener(f){listeners.delete(f)},emit(...a){for(let f of listeners)f(...a)}}};
+function fixture(o={}) {
+ const st={active:new Set(),storage:{},created:0,peak:0,probes:0,closed:0,posts:0,downloads:0,claims:0,waits:0,progress:[],finished:[],openedAfterClosed:[]};
+ const onMessage=event(),onUpdated=event(),onRemoved=event();
+ const alarms=new Map(),intervals=new Map();
+ let nextInterval=0;
+ const chrome={
+   runtime:{onInstalled:event(),onStartup:event(),onMessage},alarms:{onAlarm:event(),
+     get:async name=>alarms.get(name),create:async(name,options)=>alarms.set(name,options),clear:async name=>alarms.delete(name)},
+   storage:{local:{get:async()=>({...st.storage}),set:async d=>{
+     if(o.failWorkerState && d.state?.current_vessel && !st.failedWorkerState){
+       st.failedWorkerState=true;
+       if(o.failWorkerState==='hang') return new Promise(()=>{});
+       throw Error('popup state storage unavailable');
+     }
+     Object.assign(st.storage,d);
+   }}},
+   tabs:{onUpdated,onRemoved,create:async({url,active})=>{
+     assert.equal(active,false);assert.match(url,/\/shipid:\d+$/);const id=++st.created;
+     st.openedAfterClosed.push(st.closed);
+     if(o.late)await tick(85);
+     if(o.onCreate)await o.onCreate(id,url);
+     st.active.add(id);st.peak=Math.max(st.peak,st.active.size);return {id};
+   },remove:async id=>{
+     if(o.retry&&!st.retried){st.retried=true;throw Error('busy')}
+     assert.ok(st.active.delete(id));st.closed++;onRemoved.emit(id);
+     o.onClose?.(st.closed,id);
+   },get:async id=>{
+     if(o.onGet) await o.onGet(id);
+     if(id===1 && o.firstLoad) await o.firstLoad;
+     return {id,status:o.loading?'loading':'complete'};
+   }},
+   scripting:{executeScript:async({target,func,world,args})=>{
+     st.probes++;
+     assert.equal(func.name,'readVisibleMarker');assert.equal(world,"MAIN");assert.ok(st.active.has(target.tabId));
+     assert.ok(args.every(arg=>arg !== undefined));
+     const result={shipid:args[0],lat:17.84251,lon:106.47191,ageLabel:"6 minutes ago"};
+     return [{result:o.sample?await o.sample(result,st):result}];
+   }},
+   downloads:{download:async ({url,filename})=>{
+     if(o.downloadHang) return new Promise(()=>{});
+     assert.match(filename,/^run-.*\.json$/);st.downloads++;assert.deepEqual(JSON.parse(decodeURIComponent(url.split(',')[1])),st.payload);
+   }}
+ };
+ async function fetch(url,opts){
+   if(url.endsWith('/api/danh-sach')) return {ok:false};
+   if(url.includes('api.github.com'))return {ok:true,json:async()=>({run_id:'trusted-trigger-1',limit:4})};
+   if(url.endsWith('/api/jobs/claim')){
+     st.claims++;
+     st.claim=JSON.parse(opts.body);
+     const claimed=o.onClaim ? await o.onClaim(st.claims,st.claim) : undefined;
+     return {ok:true,json:async()=>({jobs:Array.isArray(claimed) ? claimed : (o.jobs || [])})};
+   }
+   if(url.endsWith('/api/jobs/progress')){
+     st.progress.push(JSON.parse(opts.body));
+     o.onProgress?.(st.progress.length);
+     if(o.progressOffline) throw Error('server disconnected');
+     return {ok:true,json:async()=>({ok:true})};
+   }
+   if(url.endsWith('/api/jobs/wait')){
+     st.waits++;
+     st.wait=JSON.parse(opts.body);
+     if(o.onWait) return await o.onWait(st.waits,opts);
+     return {ok:true,json:async()=>({wake:false})};
+   }
+   if(url.endsWith('/api/jobs/finish')){
+     const body=JSON.parse(opts.body);
+     st.finished.push(body);
+     o.onFinish?.(body);
+     return {ok:true,json:async()=>({ok:true})};
+   }
+   assert.equal(url,'http://127.0.0.1:8770/api/ingest'); assert.equal(opts.method,'POST');st.posts++;st.payload=JSON.parse(opts.body);return {ok:!o.offline}
+ }
+ const ctx=vm.createContext({chrome,fetch,console:{log(){},warn:console.warn},AbortController,AbortSignal,clearTimeout,
+   setTimeout:(f,ms)=>setTimeout(f,(o.firstLoad||o.onGet)&&ms===15000?1000:ms>4000?50:1),
+   setInterval:f=>{const id=++nextInterval;intervals.set(id,f);return id;},clearInterval:id=>intervals.delete(id),
+   importScripts:(...names)=>names.forEach(n=>vm.runInContext(src(n),ctx))});
+ vm.runInContext(src("background.js").replace("SCRIPT_TIMEOUT_MS = 10000","SCRIPT_TIMEOUT_MS = 50"),ctx);
+ st.run=async limit=>{await ctx.runCycle(limit);assert.equal(onUpdated.listeners.size+onRemoved.listeners.size,0);assert.equal(st.active.size,0);assert.equal(intervals.size,0);assert.equal(st.storage.state.running,false);return st.payload.vessels};
+ st.stop=()=>onMessage.emit({type:"stop"},null,()=>{});
+ st.status=()=>new Promise(resolve=>onMessage.emit({type:"status"},null,resolve));
+ st.sendMessage=(msg,sender=null)=>new Promise(resolve=>onMessage.emit(msg,sender,resolve));
+ st.fireAlarm=name=>chrome.alarms.onAlarm.emit({name});
+ st.fireHeartbeat=()=>{for(const heartbeat of intervals.values()) heartbeat();};
+ st.alarms=alarms;
+ st.ctx=ctx;
+ return st;
+}
+test("100 vessels, missing ship ID, 5 parallel tabs, ordered schema and timestamp",async()=>{
+ const s=fixture(),vs=await s.run(0);assert.equal(vs.length,100);assert.equal(s.peak,5);assert.equal(s.created,99);assert.equal(s.closed,99);
+ assert.equal(vs.filter(v=>v.status==="ok").length,99);
+ for(const v of vs){
+   if(!v.shipid){assert.equal(v.ais_received_at,null);assert.equal(v.lat,null);continue;}
+   assert.equal(v.ais_received_at,s.payload.collected_at);assert.equal(v.lat,17.8425);assert.equal(v.lon,106.4719);
+   assert.deepEqual(Object.keys(v),['mmsi','name','shipid','status','ais_received_at','lat','lon','coordinate_source','speed_kn','course_deg','heading_deg','nav_status','draught_m','origin_port','atd','destination_port','eta','position_read_at','ais_age_seconds_at_read']);
+ }
+ assert.equal(vs[0].shipid,6659092);assert.equal(s.posts,1);assert.equal(s.downloads,0);
+ assert.deepEqual(s.progress[0],{done:0,total:100,ok:0,errors:0});
+ assert.ok(s.progress.some(update=>update.done>0 && update.done<100));
+ const finalProgress=s.progress.at(-1);
+ assert.equal(finalProgress.done,100);
+ assert.equal(finalProgress.total,100);
+ assert.equal(finalProgress.ok,99);
+ assert.equal(finalProgress.errors,1);
+ assert.match(finalProgress.last_error,/chua co shipid/);
+ assert.ok(s.progress.every((update,index)=>update.ok+update.errors===update.done &&
+   (index===0 || update.done>s.progress[index-1].done)));
+});
+test("each batch waits for all five vessels before opening the next batch", {timeout:3000}, async()=>{
+ let releaseFirst;
+ const firstLoad=new Promise(resolve=>{releaseFirst=resolve;});
+ let peersFinished;
+ const firstPeersClosed=new Promise(resolve=>{peersFinished=resolve;});
+ const s=fixture({firstLoad,onClose:count=>{if(count===4) peersFinished();}});
+ const run=s.run(11);
+ try {
+   await firstPeersClosed;
+   await tick(20);
+   assert.equal(s.created,5,"the unfinished vessel still owns the first batch");
+   assert.equal(s.active.size,1);
+ } finally {
+   releaseFirst();
+ }
+ const vessels=await run;
+ assert.equal(vessels.length,11);
+ assert.equal(s.created,11);
+ assert.equal(s.closed,11);
+ assert.deepEqual(s.openedAfterClosed,[0,0,0,0,0,5,5,5,5,5,10]);
+});
+for(const mode of ['reject','hang']){
+ test(`a popup progress write can ${mode} without interrupting collection or tab cleanup`, {timeout:3000}, async()=>{
+   const s=fixture({failWorkerState:mode});
+   await s.ctx.runCycle(6);
+   assert.equal(s.failedWorkerState,true);
+   assert.equal(s.payload.vessels.length,6);
+   assert.ok(s.payload.vessels.every(vessel=>vessel.status==='ok'));
+   assert.equal(s.created,6);
+   assert.equal(s.closed,6);
+   assert.equal(s.active.size,0);
+   const status=await s.status();
+   assert.equal(status.running,false);
+   assert.equal(status.done,6);
+   assert.deepEqual(s.progress.at(-1),{done:6,total:6,ok:6,errors:0});
+ });
+}
+test("progress heartbeat reports unchanged counts while a batch is waiting", {timeout:3000}, async()=>{
+ let releaseFirst;
+ const firstLoad=new Promise(resolve=>{releaseFirst=resolve;});
+ let reportStarted;
+ const startReported=new Promise(resolve=>{reportStarted=resolve;});
+ const s=fixture({firstLoad,onProgress:count=>{if(count===1) reportStarted();}});
+ const run=s.run(1);
+ try {
+   await startReported;
+   await tick(0);
+   s.fireHeartbeat();
+   await tick(0);
+   assert.equal(s.progress.length,2);
+   assert.deepEqual(s.progress[0],{done:0,total:1,ok:0,errors:0});
+   assert.equal(s.progress[1].done,0);
+   assert.equal(s.progress[1].total,1);
+   assert.equal(s.progress[1].ok,0);
+   assert.equal(s.progress[1].errors,0);
+   assert.match(s.progress[1].current_vessel,/574710294/);
+ } finally {
+   releaseFirst();
+ }
+ await run;
+ assert.deepEqual(s.progress.at(-1),{done:1,total:1,ok:1,errors:0});
+});
+test("4-vessel cap + failed POST falls back to same JSON",async()=>{
+ const s=fixture({offline:true,progressOffline:true});await s.run(4);assert.equal(s.created,4);assert.equal(s.downloads,1);assert.equal(s.storage.state.samples.length,4);
+});
+test("trigger limit and deduplication",async()=>{
+ const s=fixture();Object.assign(s.storage,{github_token:'dummy',muse_trigger_mode:true});
+ await s.ctx.pollTrigger();await tick(35);await s.ctx.pollTrigger();await tick(15);assert.equal(s.created,4);assert.equal(s.posts,1);
+});
+test("upgrade clears Chrome's old timer and polls the server for new work",async()=>{
+ const s=fixture();
+ Object.assign(s.storage,{mvp_initialized:true,auto15:true,muse_trigger_mode:false});
+ s.alarms.set('crawl-tau-moi-gio',{periodInMinutes:15});
+ await s.ctx.initialize();
+ assert.equal(s.claim.scheduled,true);
+ assert.equal(s.alarms.get('poll-local-jobs').periodInMinutes,0.5);
+ assert.equal(s.alarms.has('crawl-tau-moi-gio'),false);
+ assert.equal(s.alarms.has('poll-github-trigger'),false);
+ s.fireAlarm('crawl-tau-moi-gio');
+ assert.equal(s.created,0);
+ s.storage.muse_trigger_mode=true;
+ await s.ctx.pollLocalJobs();
+ assert.equal(s.claim.scheduled,false);
+});
+test("a reload checks the queue immediately and a fallback file preserves its scheduled claim",async()=>{
+ const job={id:10,kind:'scheduled',claimed_at:1234.5,vessels:[
+   {mmsi:'574710294',name:'P1',shipid:'6659092'}, {mmsi:'574952599',name:'VIFISH 24',shipid:null},
+ ]};
+ const s=fixture({offline:true,jobs:[job]});
+ const interrupted={id:10,claimed_at:1233};
+ s.storage.active_scheduled_claim=interrupted;
+ await s.ctx.initialize();
+ assert.deepEqual(s.claim.interrupted,interrupted);
+ assert.equal(s.created,1);
+ assert.equal(s.closed,1);
+ assert.equal(s.payload.vessels[1].shipid,null);
+ assert.equal(s.payload.scheduled_job_id,job.id);
+ assert.equal(s.payload.scheduled_claimed_at,job.claimed_at);
+ assert.equal(s.downloads,1);
+ assert.equal(s.storage.active_scheduled_claim,null);
+});
+test("block stops queue and closes all tabs, no sparse records",async()=>{
+ const s=fixture({sample:()=>({error:'blocked'})});const vs=await s.run(25);assert(s.created>=1&&s.created<=5);assert.equal(s.closed,s.created);assert(s.storage.state.blocked);assert(s.storage.source_blocked);assert.equal(vs.length,25);assert(vs.every(v=>v.status==='error'&&v.lat===null&&v.ais_received_at===null));
+});
+test("stop during load",async()=>{
+ const s=fixture({loading:true});let p=s.run(17);await tick(3);s.stop();const vs=await p;assert.equal(s.closed,5);assert.equal(vs.length,17);assert(vs.every(v=>v.error==='da dung boi nguoi dung'));assert(s.storage.state.cancelled);
+ const stopProgress=s.progress.at(-1);
+ assert.equal(stopProgress.done,5);
+ assert.equal(stopProgress.total,17);
+ assert.equal(stopProgress.ok,0);
+ assert.equal(stopProgress.errors,5);
+ assert.equal(stopProgress.reason,'cancelled');
+ assert.match(stopProgress.last_error,/da dung boi nguoi dung/);
+});
+test('late tab creation closes even after create timeout',async()=>{
+ const s=fixture({late:true});const [v]=await s.run(1);assert.match(v.error,/timeout create/);await tick(48);assert.equal(s.closed,1);assert.equal(s.active.size,0);
+});
+for(const [name,opts] of Object.entries({
+ 'load timeout':{loading:true},'script timeout':{sample:()=>new Promise(()=>{})},
+ 'wrong MMSI':{sample:v=>({...v,mmsi:"900000000"})},'wrong ship ID':{sample:v=>({...v,shipid:1})},
+ 'outside valid lat/lon range':{sample:v=>({...v,lat:91})},
+ 'NaN':{sample:v=>({...v,lon:NaN})}, 'changing anchor':{sample:(v,s)=>({...v,lon:s.probes/1000})},
+ 'missing marker':{sample:()=>({error:"marker missing"})}, 'script error':{sample:()=>{throw Error("removed")}}
+})){
+ test(name,async()=>{const s=fixture(opts);const [v]=await s.run(1);assert.equal(s.closed,1);assert.equal(v.status,'error');assert.equal(v.lat,null);assert.equal(v.lon,null);assert.equal(v.ais_received_at,null);});
+}
+test('stablePosition preserves explicit no-marker/duplicate errors without timeout prefix and prefixes unstable marker',async()=>{
+ const sMissing=fixture({sample:()=>({error:'khong co dau tau tren ban do'})});
+ const [vMissing]=await sMissing.run(1);
+ assert.equal(vMissing.status,'error');
+ assert.equal(vMissing.error,'khong co dau tau tren ban do');
+
+ const sDup=fixture({sample:()=>({error:'co nhieu dau tau trung shipid'})});
+ const [vDup]=await sDup.run(1);
+ assert.equal(vDup.status,'error');
+ assert.equal(vDup.error,'co nhieu dau tau trung shipid');
+
+ const sUnstable=fixture({sample:(v,s)=>({...v,lon:s.probes/1000})});
+ const [vUnstable]=await sUnstable.run(1);
+ assert.equal(vUnstable.status,'error');
+ assert.equal(vUnstable.error,'timeout: dau tau chua on dinh');
+});
+test('temporary missing marker resets first sample, retries tab close',async()=>{
+ const s=fixture({sample:(v,s)=>s.probes===2?{error:'loading'}:v,retry:true});const [v]=await s.run(1);assert.equal(s.probes,4);assert.equal(s.closed,1);assert.equal(v.status,'ok');
+});
+test('timed-out tabs.create releases tabsCreating and closes late orphaned tabs', {timeout:3000}, async()=>{
+ let releaseLate;
+ const lateGate=new Promise(resolve=>{releaseLate=resolve;});
+ const s=fixture({onCreate:id=>id<=5?lateGate:undefined});
+ const vs=await s.run(6);
+ assert.equal(vs.length,6);
+ assert.ok(vs.slice(0,5).every(v=>v.status==='error' && /timeout create/.test(v.error)));
+ assert.equal(vs[5].status,'ok');
+ releaseLate();
+ await tick(20);
+ assert.equal(s.closed,6);
+ assert.equal(s.active.size,0);
+});
+test('timed-out downloads.download after failed ingest resets running and records download_timeout', {timeout:3000}, async()=>{
+ const s=fixture({offline:true,downloadHang:true});
+ const vs=await s.run(1);
+ assert.equal(vs.length,1);
+ assert.equal(vs[0].status,'ok');
+ assert.equal(s.downloads,0);
+ assert.equal(s.storage.state.running,false);
+ assert.equal(s.storage.state.delivered,null);
+ assert.equal(s.storage.state.status_reason,'download_timeout');
+ assert.match(s.storage.state.last_error,/timeout download/);
+ const status=await s.status();
+ assert.equal(status.running,false);
+});
+test('lookup job enriches verified candidate coordinates, closes tab, and posts only to /api/jobs/finish', async()=>{
+ const job={id:42,kind:'lookup',target:'P1',mmsi:'574710294'};
+ const s=fixture({jobs:[job]});
+ s.ctx.lookupVessel=async()=>({candidates:[{shipid:6659092,name:'P1',mmsi:'574710294',verified:true}]});
+ await s.ctx.pollLocalJobs();
+ assert.equal(s.created,1);
+ assert.equal(s.closed,1);
+ assert.equal(s.active.size,0);
+ assert.equal(s.posts,0);
+ assert.equal(s.finished.length,1);
+ assert.equal(s.finished[0].id,42);
+ assert.equal(s.finished[0].candidates.length,1);
+ const [c]=s.finished[0].candidates;
+ assert.equal(c.lat,17.8425);
+ assert.equal(c.lon,106.4719);
+ assert.equal(typeof c.position_read_at,'string');
+ assert.ok(c.position_read_at.length>0);
+ assert.equal(c.ais_age_seconds_at_read,360);
+ assert.equal(c.position_error,null);
+});
+test('lookup job preserves candidate with null coords and position_error when marker read fails', async()=>{
+ const job={id:43,kind:'lookup',target:'P1',mmsi:'574710294'};
+ const s=fixture({jobs:[job],sample:()=>({error:'marker missing'})});
+ s.ctx.lookupVessel=async()=>({candidates:[{shipid:6659092,name:'P1',mmsi:'574710294',verified:true}]});
+ await s.ctx.pollLocalJobs();
+ assert.equal(s.created,1);
+ assert.equal(s.closed,1);
+ assert.equal(s.active.size,0);
+ assert.equal(s.posts,0);
+ assert.equal(s.finished.length,1);
+ assert.equal(s.finished[0].id,43);
+ assert.equal(s.finished[0].candidates.length,1);
+ const [c]=s.finished[0].candidates;
+ assert.equal(c.shipid,6659092);
+ assert.equal(c.name,'P1');
+ assert.equal(c.mmsi,'574710294');
+ assert.equal(c.lat,null);
+ assert.equal(c.lon,null);
+ assert.equal(c.position_read_at,null);
+ assert.equal(c.ais_age_seconds_at_read,null);
+ assert.equal(typeof c.position_error,'string');
+ assert.ok(c.position_error.length>0);
+});
+test('poll_now from local origin triggers immediate pollLocalJobs and rejects untrusted sender', async()=>{
+ const s=fixture();
+ const denied=await s.sendMessage({type:'poll_now'},{tab:{id:1},url:'https://example.com/'});
+ assert.deepEqual({...denied},{ok:false,reason:'forbidden_sender'});
+ await tick(10);
+ assert.equal(s.claims,0);
+ const allowed=await s.sendMessage({type:'poll_now'},{tab:{id:2},url:'http://127.0.0.1:8770/'});
+ assert.deepEqual({...allowed},{ok:true,busy:false,queued:false});
+ await tick(10);
+ assert.equal(s.claims,1);
+});
+test('poll_now while busy coalesces via pendingWake into one follow-up claim', {timeout:3000}, async()=>{
+ let releaseFirst,firstStarted;
+ const firstGate=new Promise(r=>{releaseFirst=r;});
+ const started=new Promise(r=>{firstStarted=r;});
+ const s=fixture({onClaim:async n=>{if(n===1){firstStarted();await firstGate;}}});
+ const firstPoll=s.ctx.pollLocalJobs();
+ await started;
+ const w1=await s.sendMessage({type:'poll_now'},{tab:{id:1},url:'http://127.0.0.1:8770/'});
+ const w2=await s.sendMessage({type:'poll_now'},{tab:{id:1},url:'http://127.0.0.1:8770/'});
+ assert.deepEqual({...w1},{ok:true,busy:true,queued:true});
+ assert.deepEqual({...w2},{ok:true,busy:true,queued:true});
+ assert.equal(s.claims,1);
+ releaseFirst();
+ await firstPoll;
+ await tick(15);
+ assert.equal(s.claims,2);
+});
+test('wake-bridge forwards only ais-wake from same window and local origin', ()=>{
+ const listeners=[],sent=[];
+ const win={addEventListener(type,fn){if(type==='message')listeners.push(fn);}};
+ const ctx=vm.createContext({
+   window:win,
+   chrome:{runtime:{id:'ext-1',lastError:null,sendMessage(msg,cb){sent.push({...msg});cb?.();}}},
+ });
+ vm.runInContext(src('wake-bridge.js'),ctx);
+ assert.equal(listeners.length,1);
+ const [onMsg]=listeners;
+ onMsg({source:{},origin:'http://127.0.0.1:8770',data:{type:'ais-wake'}});
+ onMsg({source:win,origin:'https://example.com',data:{type:'ais-wake'}});
+ onMsg({source:win,origin:'http://127.0.0.1:8770',data:{type:'other'}});
+ onMsg({source:win,origin:'http://127.0.0.1:8770',data:null});
+ assert.equal(sent.length,0);
+ onMsg({source:win,origin:'http://127.0.0.1:8770',data:{type:'ais-wake'}});
+ assert.deepEqual(sent,[{type:'poll_now'}]);
+});
+test('idle waitForLocalJob keeps running false and stop or poll_now aborts wait cleanly', {timeout:3000}, async()=>{
+ const makePendingWait=()=>{
+   let entered,signal;
+   const started=new Promise(r=>{entered=r;});
+   const onWait=(n,opts)=>{
+     if(n>1) return {ok:true,json:async()=>({wake:false})};
+     signal=opts.signal;
+     entered();
+     return new Promise((_,reject)=>{
+       if(signal.aborted) return reject(signal.reason || Error('aborted'));
+       signal.addEventListener('abort',()=>reject(signal.reason || Error('aborted')),{once:true});
+     });
+   };
+   return {started,onWait,getSignal:()=>signal};
+ };
+ const wStop=makePendingWait();
+ const s1=fixture({onWait:wStop.onWait});
+ const p1=s1.ctx.waitForLocalJob();
+ await wStop.started;
+ assert.equal((await s1.status()).running,false);
+ s1.stop();
+ await p1;
+ assert.equal(wStop.getSignal().aborted,true);
+ assert.equal(s1.claims,0);
+
+ const wPoll=makePendingWait();
+ const s2=fixture({onWait:wPoll.onWait});
+ const p2=s2.ctx.waitForLocalJob();
+ await wPoll.started;
+ assert.equal((await s2.status()).running,false);
+ const res=await s2.sendMessage({type:'poll_now'},{tab:{id:1},url:'http://127.0.0.1:8770/'});
+ assert.deepEqual({...res},{ok:true,busy:false,queued:false});
+ await p2;
+ await tick(15);
+ assert.equal(wPoll.getSignal().aborted,true);
+ assert.equal(s2.claims,1);
+});
+test('waitForLocalJob returning wake true immediately invokes /api/jobs/claim', async()=>{
+ const s=fixture({onWait:async n=>({ok:true,json:async()=>({wake:n===1})})});
+ await s.ctx.waitForLocalJob();
+ await tick(15);
+ assert.equal(s.claims,1);
+});
+test('waitForLocalJob does not busy-loop on HTTP 404 or immediate wake false', async()=>{
+ const s404=fixture({onWait:async()=>({ok:false,status:404,json:async()=>({})})});
+ await s404.ctx.waitForLocalJob();
+ await tick(30);
+ assert.equal(s404.waits,1);
+ assert.equal(s404.claims,0);
+
+ const sFalse=fixture({onWait:async()=>({ok:true,json:async()=>({wake:false})})});
+ await sFalse.ctx.waitForLocalJob();
+ await tick(30);
+ assert.equal(sFalse.waits,1);
+ assert.equal(sFalse.claims,0);
+});
+test('poll_now during scheduled run executes priority lookup concurrently without exceeding MAX_PARALLEL or closing scheduled tabs', {timeout:3000}, async()=>{
+ const scheduledVessels=Array.from({length:6},(_,i)=>({mmsi:`57471029${i}`,name:`S${i+1}`,shipid:6659091+i}));
+ const scheduledJob={id:77,kind:'scheduled',claimed_at:1000,vessels:scheduledVessels};
+ const lookupJob={id:99,kind:'lookup',target:'PRIORITY',mmsi:'574999001'};
+ let releaseHeld,releaseFifth,allFiveOpen,lookupClaimed,lookupFinished,priorityTabSeen;
+ const heldGate=new Promise(r=>{releaseHeld=r;});
+ const fifthGate=new Promise(r=>{releaseFifth=r;});
+ const fiveOpen=new Promise(r=>{allFiveOpen=r;});
+ const claimed=new Promise(r=>{lookupClaimed=r;});
+ const finished=new Promise(r=>{lookupFinished=r;});
+ const prioritySeen=new Promise(r=>{priorityTabSeen=r;});
+ const scheduledTabIds=[];
+ const priorityTabIds=[];
+ const closedIds=[];
+ let scheduledDone=false;
+ let activeWhenPriorityOpened=0;
+ let scheduledAliveAtLookupFinish=false;
+ let closedBeforeLookupFinish=[];
+ let priorityClaims=0;
+ const s=fixture({
+   onCreate:(id,url)=>{
+     if(/\/shipid:999000\d+$/.test(url)) priorityTabIds.push(id);
+     else if(scheduledTabIds.length<5) scheduledTabIds.push(id);
+   },
+   onGet:async id=>{
+     if(s.active.size===5 && scheduledTabIds.length===5) allFiveOpen();
+     if(scheduledTabIds.slice(0,4).includes(id)) await heldGate;
+     else if(id===scheduledTabIds[4]) await fifthGate;
+     else if(priorityTabIds.includes(id)){
+       activeWhenPriorityOpened=s.active.size;
+       priorityTabSeen();
+     }
+   },
+   onClose:(_count,id)=>{closedIds.push(id);},
+   onClaim:(_n,body)=>{
+     if(body?.priority_only){
+       priorityClaims++;
+       if(priorityClaims===1){lookupClaimed();return [lookupJob];}
+       return [];
+     }
+     return [];
+   },
+   onFinish:()=>{
+     scheduledAliveAtLookupFinish=!scheduledDone && scheduledTabIds.slice(0,4).every(id=>s.active.has(id));
+     closedBeforeLookupFinish=closedIds.slice();
+     lookupFinished();
+   },
+ });
+ s.ctx.lookupVessel=async()=>({candidates:[
+   {shipid:9990001,name:'LOOKUP 1',mmsi:'574999001',verified:true},
+   {shipid:9990002,name:'LOOKUP 2',mmsi:'574999002',verified:true},
+ ]});
+ const scheduledRun=s.ctx.runCycle(0,scheduledVessels,scheduledJob).then(res=>{scheduledDone=true;return res;});
+ try {
+   await fiveOpen;
+   const resp=await s.sendMessage({type:'poll_now'},{tab:{id:1},url:'http://127.0.0.1:8770/'});
+   assert.deepEqual({...resp},{ok:true,busy:true,parallel:true,queued:true});
+   await claimed;
+   assert.equal(scheduledDone,false);
+   releaseFifth();
+   await prioritySeen;
+   assert.ok(activeWhenPriorityOpened<=5,`expected <= 5 open tabs, got ${activeWhenPriorityOpened}`);
+   await finished;
+   assert.equal(scheduledDone,false,'lookup must finish before scheduled run ends');
+   assert.equal(scheduledAliveAtLookupFinish,true,'closeLaneTabs("priority") must leave scheduled tabs untouched');
+   assert.deepEqual(scheduledTabIds.slice(0,4).filter(id=>closedBeforeLookupFinish.includes(id)),[]);
+   assert.ok(priorityTabIds.length===2 && priorityTabIds.every(id=>closedBeforeLookupFinish.includes(id)));
+ } finally {
+   releaseFifth();
+   releaseHeld();
+ }
+ await scheduledRun;
+ assert.equal(scheduledDone,true);
+ assert.equal(s.active.size,0);
+ assert.equal(s.created,8);
+ assert.equal(s.closed,8);
+ assert.ok(s.peak<=5,`peak open tabs exceeded MAX_PARALLEL: ${s.peak}`);
+ assert.equal(s.peak,5);
+ assert.equal(s.payload.vessels.length,6);
+ assert.ok(s.payload.vessels.every(v=>v.status==='ok'));
+ assert.equal(s.finished.length,1);
+ assert.equal(s.finished[0].id,99);
+ assert.ok(s.finished[0].candidates.every(c=>Number.isFinite(c.lat)&&Number.isFinite(c.lon)&&c.position_error===null));
+ assert.equal(s.storage.state.running,false);
+});
+test('crawlOne backfills missing vessel names via fetchPublicDetails and skips name lookup when already real', async()=>{
+ const calls=[];
+ const s=fixture({sample:v=>v});
+ s.ctx.fetchPublicDetails=async(shipid,requireAge,requireName)=>{
+   calls.push({shipid,requireAge,requireName});
+   return {mmsi:'574710294',name:'BIEN DONG 01',age:120,readAt:'2026-12-20T03:00:00.000Z'};
+ };
+ for(const badName of ['','574710294','Tàu · 574710294','Vessel 574710294']){
+   calls.length=0;
+   const rec=await s.ctx.crawlOne({mmsi:'574710294',name:badName,shipid:6659092});
+   assert.equal(rec.status,'ok');
+   assert.equal(rec.name,'BIEN DONG 01');
+   assert.deepEqual(calls,[{shipid:6659092,requireAge:false,requireName:true}]);
+ }
+ calls.length=0;
+ const realRec=await s.ctx.crawlOne({mmsi:'574710294',name:'P1',shipid:6659092});
+ assert.equal(realRec.status,'ok');
+ assert.equal(realRec.name,'P1');
+ assert.equal(calls.length,0);
+
+ const sNoAge=fixture({sample:v=>({...v,ageLabel:null})});
+ const ageCalls=[];
+ sNoAge.ctx.fetchPublicDetails=async(shipid,requireAge,requireName)=>{
+   ageCalls.push({shipid,requireAge,requireName});
+   return {mmsi:'574710294',name:'SHOULD NOT REPLACE',age:90,readAt:'2026-12-20T03:00:00.000Z'};
+ };
+ const ageRec=await sNoAge.ctx.crawlOne({mmsi:'574710294',name:'P1',shipid:6659092});
+ assert.equal(ageRec.status,'ok');
+ assert.equal(ageRec.name,'P1');
+ assert.equal(ageRec.ais_age_seconds_at_read,90);
+ assert.deepEqual(ageCalls,[{shipid:6659092,requireAge:true,requireName:false}]);
+});

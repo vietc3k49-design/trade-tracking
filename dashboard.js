@@ -1,0 +1,1120 @@
+"use strict";
+
+const $ = id => document.getElementById(id);
+const state = {tab: "all", filter: "all", vessels: [], jobs: [], selected: null, confirmDeleteMmsi: null, preview: false, previewCandidate: null, pendingLookupJobId: null, importPreviewJobId: null, mapStyle: "satellite"};
+const freshness = {fresh: "#43dfaa", aging: "#f9c55c", stale: "#ff8480", unknown: "#a1b2c8"};
+const jobLabel = {queued: "Đang chờ Chrome", running: "Đang xử lý", done: "Hoàn tất", error: "Lỗi"};
+const clock = new Intl.DateTimeFormat("vi-VN", {hour: "2-digit", minute: "2-digit"});
+const dateTime = new Intl.DateTimeFormat("vi-VN", {dateStyle: "short", timeStyle: "short"});
+let map = null;
+let hoverPopup = null;
+let hasMapboxToken = false;
+let STYLES = {};
+let initialFitDone = false;
+let lastBucketMap = new Map();
+
+function buildEsriStyle() {
+  return {
+    version: 8,
+    sources: {
+      esri: {
+        type: "raster",
+        tiles: [
+          "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        ],
+        tileSize: 256,
+        attribution: "Tiles © Esri — Esri, Maxar, Earthstar Geographics",
+        maxzoom: 19,
+      },
+    },
+    layers: [
+      {
+        id: "esri-imagery",
+        type: "raster",
+        source: "esri",
+      },
+    ],
+  };
+}
+
+function buildMapboxRasterStyle(styleId, token) {
+  return {
+    version: 8,
+    glyphs: "mapbox://fonts/mapbox/{fontstack}/{range}.pbf",
+    sources: {
+      basemap: {
+        type: "raster",
+        tiles: [
+          "https://api.mapbox.com/styles/v1/mapbox/" +
+            styleId +
+            "/tiles/512/{z}/{x}/{y}@2x?access_token=" +
+            encodeURIComponent(token),
+        ],
+        tileSize: 512,
+        maxzoom: 19,
+        attribution: "© Mapbox © OpenStreetMap",
+      },
+    },
+    layers: [
+      {
+        id: "basemap-layer",
+        type: "raster",
+        source: "basemap",
+      },
+    ],
+  };
+}
+
+function buildStyles(token, hasToken) {
+  const esri = buildEsriStyle();
+  if (!hasToken || !token) return {esri};
+  return {
+    satellite: buildMapboxRasterStyle("satellite-v9", token),
+    "satellite-streets": buildMapboxRasterStyle("satellite-streets-v12", token),
+    dark: buildMapboxRasterStyle("dark-v11", token),
+    light: buildMapboxRasterStyle("light-v11", token),
+    esri,
+  };
+}
+
+function node(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text) el.textContent = text;
+  return el;
+}
+
+function button(text, handler, className = "small") {
+  const el = node("button", className, text);
+  el.type = "button";
+  el.addEventListener("click", handler);
+  return el;
+}
+
+async function api(path, data) {
+  const request = {cache: "no-store", signal: AbortSignal.timeout(5000)};
+  if (data) Object.assign(request, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data)});
+  const response = await fetch(path, request);
+  const body = await response.json();
+  if (!response.ok) throw Error(body.error || `HTTP ${response.status}`);
+  return body;
+}
+
+function signalAge(epoch, now = Date.now()) {
+  return Number.isFinite(epoch) ? Math.max(0, Math.floor((now - epoch) / 60000)) : null;
+}
+
+function ageLabel(minutes) {
+  if (minutes === null) return "Chưa rõ thời điểm AIS";
+  if (minutes < 60) return `AIS · khoảng ${minutes} phút trước`;
+  const hours = Math.floor(minutes / 60);
+  return `AIS · khoảng ${hours} giờ ${minutes % 60} phút trước`;
+}
+
+function ageBand(minutes) {
+  return minutes === null ? "unknown" : minutes < 60 ? "fresh" : minutes < 360 ? "aging" : "stale";
+}
+
+const SOURCE_MISSING_PATTERNS = [
+  "chua co shipid",
+  "khong tim thay",
+  "no records found",
+  "out-of-range",
+  "out of range",
+  "khong co dau tau tren ban do",
+  "khong co dau tau duy nhat",
+  "co nhieu dau tau trung shipid",
+  "dau tau bi an",
+  "dau tau ngoai vung ban do",
+  "sai mmsi",
+  "sai shipid",
+  "toa do khong hop le",
+];
+
+function hasAttemptFailure(vessel) {
+  return vessel?.last_fetch_failed === true || (Boolean(vessel?.latest_attempt_status) && vessel.latest_attempt_status !== "ok");
+}
+
+function normalizeAttemptError(errorText) {
+  return String(errorText || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[đĐ]/g, "d")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isSourceMissingError(errorText) {
+  const normalized = normalizeAttemptError(errorText);
+  if (!normalized) return false;
+  return SOURCE_MISSING_PATTERNS.some(pattern => normalized.includes(pattern));
+}
+
+function isFetchFailed(vessel) {
+  return hasAttemptFailure(vessel) && !isSourceMissingError(vessel?.latest_attempt_error);
+}
+
+function isSourceMissing(vessel) {
+  return hasAttemptFailure(vessel) && isSourceMissingError(vessel?.latest_attempt_error);
+}
+
+function vesselBucket(vessel, now = Date.now()) {
+  if (isFetchFailed(vessel)) return "failed";
+  if (isSourceMissing(vessel)) return "unknown";
+  return ageBand(signalAge(vessel?.ais_position_epoch_ms, now));
+}
+
+function formatAttemptReason(errorText) {
+  const normalized = normalizeAttemptError(errorText);
+  if (normalized.includes("chua co shipid")) return "Chưa có shipid / chưa thấy hồ sơ trên MarineTraffic";
+  if (normalized.includes("khong tim thay") || normalized.includes("no records found")) return "Không tìm thấy tàu trên MarineTraffic";
+  if (normalized.includes("khong co dau tau tren ban do") || normalized.includes("khong co dau tau duy nhat")) return "Không thấy dấu tàu trên bản đồ MarineTraffic";
+  if (normalized.includes("co nhieu dau tau trung shipid")) return "Có nhiều dấu tàu trùng shipid trên bản đồ";
+  if (normalized.includes("dau tau bi an")) return "Dấu tàu đang bị ẩn trên bản đồ";
+  if (normalized.includes("dau tau ngoai vung ban do")) return "Dấu tàu ngoài vùng hiển thị bản đồ";
+  if (normalized.includes("sai mmsi")) return "Sai MMSI đối chiếu trên MarineTraffic";
+  if (normalized.includes("sai shipid")) return "Sai shipid trên bản đồ MarineTraffic";
+  if (normalized.includes("toa do khong hop le")) return "Tọa độ đọc được không hợp lệ";
+  if (normalized.includes("out-of-range") || normalized.includes("out of range")) return "Tàu ngoài vùng phủ AIS (Out-of-Range)";
+  return String(errorText || "").trim() || "Không rõ lý do";
+}
+
+function matchesFilter(vessel) {
+  return state.filter === "all" ? true : vesselBucket(vessel) === state.filter;
+}
+
+function baseVessels() {
+  const query = $("search").value.trim().toLowerCase();
+  return state.vessels.filter(v =>
+    !query || vesselName(v).toLowerCase().includes(query) || v.mmsi.includes(query));
+}
+
+function updateFilterCounts() {
+  $("tab-count-all").textContent = `(${state.vessels.length})`;
+  if (state.tab === "jobs") return;
+  const base = baseVessels();
+  const counts = {all: base.length, fresh: 0, aging: 0, stale: 0, unknown: 0, failed: 0};
+  for (const v of base) {
+    counts[vesselBucket(v)]++;
+  }
+  for (const el of document.querySelectorAll("[data-filter]")) {
+    const countEl = el.querySelector(".count");
+    if (countEl) countEl.textContent = String(counts[el.dataset.filter] ?? 0);
+  }
+}
+
+function formatDateTime(iso) {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? dateTime.format(new Date(ms)) : null;
+}
+
+function ageNode(vessel) {
+  const el = node("span", "age small-text", ageLabel(signalAge(vessel.ais_position_epoch_ms)));
+  if (Number.isFinite(vessel.ais_position_epoch_ms)) el.dataset.aisEpoch = vessel.ais_position_epoch_ms;
+  return el;
+}
+
+function ageTick() {
+  const now = Date.now();
+  for (const el of document.querySelectorAll("[data-ais-epoch]")) {
+    const label = ageLabel(signalAge(Number(el.dataset.aisEpoch), now));
+    if (el.textContent !== label) el.textContent = label;
+  }
+  updateFilterCounts();
+  let bucketChanged = false;
+  for (const vessel of state.vessels) {
+    if (lastBucketMap.get(vessel.mmsi) !== vesselBucket(vessel, now)) {
+      bucketChanged = true;
+      break;
+    }
+  }
+  if (bucketChanged) updateGeoJson(now);
+}
+
+function position(vessel) {
+  if (Number.isFinite(vessel?.lat) && Number.isFinite(vessel?.lon)) return [vessel.lat, vessel.lon];
+  return null;
+}
+
+function vesselName(vessel) { return vessel.name || vessel.mmsi; }
+
+function bucketColors(bucket) {
+  if (bucket === "failed") return {color: "#ff3b3b", stroke: "#ffd0d0"};
+  if (bucket === "unknown") return {color: "#9aaab9", stroke: "#d8e4ec"};
+  return {color: freshness[bucket] || freshness.unknown, stroke: "#ffffff"};
+}
+
+function showMapError(title, detail) {
+  const box = $("map-error");
+  if (!box) return;
+  const wrap = node("div", "");
+  const heading = node("strong", "", title);
+  heading.style.display = "block";
+  heading.style.marginBottom = "4px";
+  wrap.append(heading);
+  if (detail) wrap.append(node("div", "muted small-text", detail));
+  box.replaceChildren(wrap);
+}
+
+function clearMapError() {
+  const box = $("map-error");
+  if (box) box.replaceChildren();
+}
+
+function syncStyleButtons() {
+  const switcher = $("style-switcher");
+  if (!switcher) return;
+  for (const btn of switcher.querySelectorAll("[data-style]")) {
+    const styleKey = btn.dataset.style;
+    btn.disabled = !window.mapboxgl || (!hasMapboxToken && styleKey !== "esri");
+    btn.setAttribute("aria-pressed", String(styleKey === state.mapStyle));
+  }
+}
+
+function buildGeoJson(now = Date.now()) {
+  const features = [];
+  const nextBucketMap = new Map();
+  for (const vessel of state.vessels) {
+    const bucket = vesselBucket(vessel, now);
+    nextBucketMap.set(vessel.mmsi, bucket);
+    const coords = position(vessel);
+    if (!coords) continue;
+    const isSelected = vessel.mmsi === state.selected;
+    if (!isSelected && !matchesFilter(vessel)) continue;
+    const {color, stroke} = bucketColors(bucket);
+    features.push({
+      type: "Feature",
+      geometry: {
+        type: "Point",
+        coordinates: [vessel.lon, vessel.lat],
+      },
+      properties: {
+        mmsi: String(vessel.mmsi || ""),
+        label: vesselName(vessel),
+        bucket,
+        color,
+        stroke,
+        selected: isSelected,
+        ageText: ageLabel(signalAge(vessel.ais_position_epoch_ms, now)),
+      },
+    });
+  }
+  lastBucketMap = nextBucketMap;
+  return {type: "FeatureCollection", features};
+}
+
+function buildPreviewGeoJson() {
+  const candidate = state.previewCandidate;
+  if (!candidate || !position(candidate)) return {type: "FeatureCollection", features: []};
+  const name = vesselName(candidate) || (candidate.shipid ? `Shipid ${candidate.shipid}` : "Tàu");
+  return {
+    type: "FeatureCollection",
+    features: [{
+      type: "Feature",
+      geometry: {
+        type: "Point",
+        coordinates: [candidate.lon, candidate.lat],
+      },
+      properties: {
+        label: `Xem trước (chưa lưu): ${name}`,
+        mmsi: String(candidate.mmsi || ""),
+        ageText: ageLabel(signalAge(candidate.ais_position_epoch_ms)),
+      },
+    }],
+  };
+}
+
+function ensureLayers() {
+  if (!map) return;
+  try {
+    if (!map.getSource("vessels")) {
+      map.addSource("vessels", {type: "geojson", data: buildGeoJson()});
+    }
+  } catch (_) {
+    return;
+  }
+
+  if (!map.getLayer("vessel-selection-ring")) {
+    try {
+      map.addLayer({
+        id: "vessel-selection-ring",
+        type: "circle",
+        source: "vessels",
+        filter: ["==", ["get", "selected"], true],
+        paint: {
+          "circle-radius": 18,
+          "circle-color": "#69dded",
+          "circle-opacity": 0.16,
+          "circle-stroke-color": "#69dded",
+          "circle-stroke-width": 2.5,
+          "circle-stroke-opacity": 0.95,
+        },
+      });
+    } catch (_) {}
+  }
+
+  if (!map.getLayer("vessel-points")) {
+    try {
+      map.addLayer({
+        id: "vessel-points",
+        type: "circle",
+        source: "vessels",
+        paint: {
+          "circle-radius": ["case", ["get", "selected"], 9, 6],
+          "circle-color": ["get", "color"],
+          "circle-opacity": 0.95,
+          "circle-stroke-color": ["get", "stroke"],
+          "circle-stroke-width": ["case", ["get", "selected"], 2.5, 1.5],
+        },
+      });
+    } catch (_) {}
+  }
+
+  if (hasMapboxToken && state.mapStyle !== "esri" && !map.getLayer("vessel-labels")) {
+    try {
+      map.addLayer({
+        id: "vessel-labels",
+        type: "symbol",
+        source: "vessels",
+        minzoom: 12,
+        layout: {
+          "text-field": ["get", "label"],
+          "text-size": 11,
+          "text-offset": [0, 1.35],
+          "text-anchor": "top",
+          "text-optional": true,
+        },
+        paint: {
+          "text-color": "#edf4fc",
+          "text-halo-color": "#0b1421",
+          "text-halo-width": 1.5,
+        },
+      });
+    } catch (_) {}
+  }
+
+  try {
+    if (!map.getSource("preview")) {
+      map.addSource("preview", {type: "geojson", data: buildPreviewGeoJson()});
+    }
+  } catch (_) {
+    return;
+  }
+
+  if (!map.getLayer("preview-ring")) {
+    try {
+      map.addLayer({
+        id: "preview-ring",
+        type: "circle",
+        source: "preview",
+        paint: {
+          "circle-radius": 15,
+          "circle-color": "#00e5ff",
+          "circle-opacity": 0.2,
+          "circle-stroke-color": "#00e5ff",
+          "circle-stroke-width": 2.5,
+        },
+      });
+    } catch (_) {}
+  }
+
+  if (!map.getLayer("preview-point")) {
+    try {
+      map.addLayer({
+        id: "preview-point",
+        type: "circle",
+        source: "preview",
+        paint: {
+          "circle-radius": 7,
+          "circle-color": "#00e5ff",
+          "circle-opacity": 0.95,
+          "circle-stroke-color": "#e0fcff",
+          "circle-stroke-width": 2.5,
+        },
+      });
+    } catch (_) {}
+  }
+}
+
+function updateGeoJson(now = Date.now()) {
+  if (!map) return;
+  const source = map.getSource("vessels");
+  if (source) source.setData(buildGeoJson(now));
+}
+
+function updatePreviewGeoJson() {
+  if (!map) return;
+  const source = map.getSource("preview");
+  if (source) source.setData(buildPreviewGeoJson());
+}
+
+function renderMap() {
+  updateGeoJson();
+}
+
+function clearPreviewPin() {
+  if (!map) return;
+  const source = map.getSource("preview");
+  if (source) source.setData({type: "FeatureCollection", features: []});
+}
+
+function fitMap() {
+  if (!map || !window.mapboxgl) return;
+  const visible = state.vessels.filter(v => position(v) !== null && (v.mmsi === state.selected || matchesFilter(v)));
+  if (!visible.length) return;
+  if (visible.length === 1) {
+    map.flyTo({center: [visible[0].lon, visible[0].lat], zoom: 12, essential: true});
+    return;
+  }
+  const bounds = new mapboxgl.LngLatBounds();
+  for (const vessel of visible) {
+    bounds.extend([vessel.lon, vessel.lat]);
+  }
+  map.fitBounds(bounds, {padding: 50, maxZoom: 12});
+}
+
+function setMapStyle(key) {
+  if (!STYLES[key] || key === state.mapStyle) return;
+  if (!hasMapboxToken && key !== "esri") return;
+  state.mapStyle = key;
+  syncStyleButtons();
+  if (map) {
+    clearMapError();
+    map.setStyle(STYLES[key], {diff: false});
+    map.once("styledata", () => {
+      if (!map.getSource("vessels") || !map.getSource("preview")) ensureLayers();
+      updateGeoJson();
+      updatePreviewGeoJson();
+    });
+  }
+}
+
+function buildHoverPopupContent(props) {
+  const container = node("div", "");
+  const title = node("div", "", props.label || props.mmsi || "Tàu");
+  title.style.fontWeight = "600";
+  container.append(title);
+  if (props.mmsi) {
+    const mmsiLine = node("div", "muted small-text", `MMSI ${props.mmsi}`);
+    container.append(mmsiLine);
+  }
+  if (props.ageText) {
+    const ageLine = node("div", "small-text", props.ageText);
+    ageLine.style.marginTop = "2px";
+    container.append(ageLine);
+  }
+  return container;
+}
+
+function bindMapInteractions() {
+  if (!map) return;
+  hoverPopup = new mapboxgl.Popup({closeButton: false, closeOnClick: false, offset: 12});
+
+  const showHover = event => {
+    map.getCanvas().style.cursor = "pointer";
+    const feature = event.features && event.features[0];
+    const coords = feature?.geometry?.coordinates;
+    if (!Array.isArray(coords) || coords.length < 2) return;
+    hoverPopup
+      .setLngLat(coords)
+      .setDOMContent(buildHoverPopupContent(feature.properties || {}))
+      .addTo(map);
+  };
+  const hideHover = () => {
+    map.getCanvas().style.cursor = "";
+    if (hoverPopup) hoverPopup.remove();
+  };
+
+  map.on("mouseenter", "vessel-points", showHover);
+  map.on("mousemove", "vessel-points", showHover);
+  map.on("mouseleave", "vessel-points", hideHover);
+  map.on("mouseenter", "preview-point", showHover);
+  map.on("mouseleave", "preview-point", hideHover);
+
+  map.on("click", "vessel-points", event => {
+    const mmsi = event.features?.[0]?.properties?.mmsi;
+    if (mmsi) selectVessel(String(mmsi), true);
+  });
+
+  map.on("style.load", () => {
+    ensureLayers();
+    updateGeoJson();
+    updatePreviewGeoJson();
+    if (!initialFitDone && state.vessels.some(v => position(v) !== null)) {
+      initialFitDone = true;
+      fitMap();
+    }
+  });
+
+  map.on("sourcedata", event => {
+    if ((event?.sourceId === "basemap" || event?.sourceId === "esri") && event?.tile?.state === "loaded") {
+      clearMapError();
+    }
+  });
+
+  map.on("error", event => {
+    const err = event?.error;
+    const status = err?.status;
+    const msg = String(err?.message || "");
+    if (status === 429 || /\b429\b|too many requests/i.test(msg)) {
+      showMapError(
+        "Mapbox tạm giới hạn tốc độ tải bản đồ (429)",
+        "Hãy chuyển sang kiểu bản đồ Esri cũ ở góc phải để tiếp tục xem bản đồ vệ tinh."
+      );
+      return;
+    }
+    if (status === 401 || status === 403 || /unauthorized|forbidden|access token|invalid token|not authorized/i.test(msg)) {
+      showMapError(
+        "Không tải được bản đồ Mapbox (401/403)",
+        "Hãy kiểm tra cấu hình Mapbox hoặc chuyển sang kiểu bản đồ Esri cũ ở góc phải."
+      );
+    }
+  });
+}
+
+async function initMap() {
+  if (!window.mapboxgl) {
+    syncStyleButtons();
+    $("map").append(node("p", "empty", "Không tải được bản đồ vệ tinh."));
+    return;
+  }
+
+  let config = {has_token: false, mapbox_token: ""};
+  try {
+    config = await api("/api/map-config");
+  } catch (_) {}
+
+  const token = typeof config?.mapbox_token === "string" ? config.mapbox_token.trim() : "";
+  hasMapboxToken = Boolean(config?.has_token && token);
+  STYLES = buildStyles(token, hasMapboxToken);
+
+  if (hasMapboxToken) {
+    mapboxgl.accessToken = token;
+    state.mapStyle = "satellite";
+  } else {
+    state.mapStyle = "esri";
+  }
+  syncStyleButtons();
+
+  map = new mapboxgl.Map({
+    container: "map",
+    style: STYLES[state.mapStyle],
+    center: [107.5, 16.5],
+    zoom: 7,
+    maxZoom: 19,
+    attributionControl: true,
+  });
+  map.addControl(new mapboxgl.NavigationControl({showCompass: true}), "top-left");
+  map.addControl(new mapboxgl.ScaleControl({maxWidth: 120, unit: "metric"}), "top-left");
+  bindMapInteractions();
+}
+
+function previewLookupCandidate(candidate, focusMap = true) {
+  state.selected = null;
+  state.confirmDeleteMmsi = null;
+  state.previewCandidate = candidate || null;
+  renderPanel();
+  updateGeoJson();
+  updatePreviewGeoJson();
+  renderSelection();
+  if (focusMap && map && state.previewCandidate && position(state.previewCandidate)) {
+    map.flyTo({
+      center: [state.previewCandidate.lon, state.previewCandidate.lat],
+      zoom: Math.max(map.getZoom(), 11),
+      essential: true,
+    });
+  }
+}
+
+function clearPreviewCandidate() {
+  state.previewCandidate = null;
+  clearPreviewPin();
+  renderSelection();
+}
+
+function applyTabState(tab) {
+  const nextTab = tab === "jobs" ? "jobs" : "all";
+  state.tab = nextTab;
+  for (const el of document.querySelectorAll("[data-tab]")) {
+    el.classList.toggle("active", el.dataset.tab === nextTab);
+    el.setAttribute("aria-pressed", String(el.dataset.tab === nextTab));
+  }
+  $("filter-bar").hidden = nextTab === "jobs";
+}
+
+function selectVessel(mmsi, focus = true) {
+  state.previewCandidate = null;
+  clearPreviewPin();
+  if (state.selected !== mmsi) state.confirmDeleteMmsi = null;
+  state.selected = mmsi;
+  const vessel = mmsi ? state.vessels.find(v => v.mmsi === mmsi) : null;
+  if (vessel && state.tab === "jobs") {
+    applyTabState("all");
+  }
+  renderPanel();
+  renderMap();
+  renderSelection();
+  if (mmsi) {
+    const card = [...$("sidebar-list").querySelectorAll(".ship")].find(el => el.dataset.mmsi === mmsi);
+    if (card) card.scrollIntoView({block: "center", behavior: "smooth"});
+  }
+  if (focus && map && vessel && position(vessel)) {
+    map.flyTo({center: [vessel.lon, vessel.lat], zoom: Math.max(map.getZoom(), 12), essential: true});
+  }
+}
+
+let messageTimer = null;
+function setMessage(text, isError = false) {
+  if (messageTimer) {
+    clearTimeout(messageTimer);
+    messageTimer = null;
+  }
+  const el = $("sidebar-message");
+  el.textContent = text || "";
+  el.classList.toggle("is-error", Boolean(isError && text));
+  el.hidden = !text;
+  if (text && !isError) {
+    messageTimer = setTimeout(() => {
+      el.textContent = "";
+      el.classList.remove("is-error");
+      el.hidden = true;
+      messageTimer = null;
+    }, 5000);
+  }
+}
+
+function setImportMessage(text, isError = false) {
+  const el = $("import-message");
+  el.textContent = text || "";
+  el.classList.toggle("is-error", Boolean(isError && text));
+}
+
+function setTab(tab) {
+  applyTabState(tab);
+  renderPanel();
+  renderMap();
+}
+
+function setFilter(filter) {
+  state.filter = filter;
+  for (const el of document.querySelectorAll("[data-filter]")) {
+    el.setAttribute("aria-pressed", String(el.dataset.filter === filter));
+  }
+  renderPanel();
+  renderMap();
+}
+
+function wakeExtension() {
+  try {
+    window.postMessage({type: "ais-wake"}, window.location.origin);
+  } catch (_) {}
+}
+
+async function requestPosition(mmsis) {
+  try {
+    await api("/api/jobs/position", {mmsis});
+    wakeExtension();
+    setMessage("Đã gửi yêu cầu lấy vị trí.");
+    setTab("jobs");
+    await refresh();
+  } catch (error) { setMessage(error.message, true); }
+}
+
+async function lookup(criteria) {
+  try {
+    const res = await api("/api/jobs/lookup", criteria);
+    wakeExtension();
+    const jobId = res?.jobs?.[0] ?? res?.job?.id ?? res?.id ?? null;
+    if (jobId != null) state.pendingLookupJobId = jobId;
+    setMessage("Đã gửi yêu cầu tìm tàu.");
+    setTab("jobs");
+    await refresh();
+  } catch (error) { setMessage(error.message, true); }
+}
+
+function renderPreviewSelection(el, candidate) {
+  const coords = position(candidate);
+  const name = vesselName(candidate) || (candidate.shipid ? `Shipid ${candidate.shipid}` : "Tàu");
+  const badge = node("div", "selection-preview");
+  const dot = node("span", "dot preview");
+  dot.setAttribute("aria-hidden", "true");
+  badge.append(dot, document.createTextNode("Xem trước · Chưa lưu"));
+  const title = node("div", "row");
+  title.append(node("h2", "selection-title fill", name), button("Đóng", clearPreviewCandidate));
+  const idParts = [];
+  if (candidate.mmsi) idParts.push(`MMSI ${candidate.mmsi}`);
+  if (candidate.shipid) idParts.push(`Shipid ${candidate.shipid}`);
+  const id = node("p", "selection-detail muted small-text", idParts.join(" · ") || "Chưa có MMSI / Shipid");
+  const parts = [badge, title, id];
+  if (coords) {
+    parts.push(node("p", "selection-detail coordinate", coords.map(n => n.toFixed(5)).join(", ")));
+  } else {
+    parts.push(node("p", "selection-detail muted", "Chưa lấy được tọa độ"));
+    if (candidate.position_error) parts.push(node("div", "selection-error", candidate.position_error));
+  }
+  parts.push(ageNode(candidate));
+  const readAt = formatDateTime(candidate.position_read_at);
+  if (readAt) parts.push(node("div", "muted small-text", `Đọc lúc ${readAt}`));
+  parts.push(node("div", "selection-detail muted small-text", "Lưu vào danh sách sẽ tự động bật theo dõi ở lượt thu thập kế tiếp."));
+  const actions = node("div", "selection-actions");
+  actions.append(
+    button("Thêm vào danh sách", async () => {
+      openImport(candidate);
+      try { await preview(); } catch (error) { setImportMessage(error.message, true); }
+    }, "primary small"),
+    button("Đóng", clearPreviewCandidate, "small"),
+  );
+  parts.push(actions);
+  el.replaceChildren(...parts);
+}
+
+function renderSelection() {
+  const el = $("selection");
+  const vessel = state.vessels.find(item => item.mmsi === state.selected);
+  if (!vessel) {
+    if (state.previewCandidate) {
+      el.hidden = false;
+      renderPreviewSelection(el, state.previewCandidate);
+      return;
+    }
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  const coords = position(vessel);
+  const failed = isFetchFailed(vessel);
+  const missing = isSourceMissing(vessel);
+  const title = node("div", "row");
+  title.append(node("h2", "selection-title fill", vesselName(vessel)), button("Đóng", () => selectVessel(null)));
+  const id = node("p", "selection-detail muted small-text", `MMSI ${vessel.mmsi}${vessel.shipid ? ` · Shipid ${vessel.shipid}` : ""}`);
+  const point = node("p", "selection-detail coordinate", coords ? coords.map(n => n.toFixed(5)).join(", ") : "Chưa có tọa độ");
+  const readAt = formatDateTime(vessel.position_read_at);
+  const time = readAt ? `${(failed || missing) ? "Vị trí lưu gần nhất" : "Thu thập lúc"} ${readAt}` : "Chưa thu thập";
+  const actions = node("div", "selection-actions");
+  if (vessel.shipid) actions.append(button("Lấy vị trí ngay", () => requestPosition([vessel.mmsi]), "primary small"));
+  actions.append(button(vessel.shipid ? "Kiểm tra Ship ID" : "Tìm Ship ID", () =>
+    lookup({name: vessel.name === vessel.mmsi ? "" : vessel.name, mmsi: vessel.mmsi}), "small"));
+  actions.append(button("Xóa tàu", () => {
+    state.confirmDeleteMmsi = state.confirmDeleteMmsi === vessel.mmsi ? null : vessel.mmsi;
+    renderSelection();
+  }, "small btn-danger-outline"));
+  const parts = [title, id];
+  if (failed) {
+    const errorBox = node("div", "selection-error");
+    errorBox.append(node("strong", "", "Lỗi thu thập (hệ thống)"));
+    const reason = formatAttemptReason(vessel.latest_attempt_error);
+    const attemptAt = formatDateTime(vessel.latest_attempt_at);
+    errorBox.append(node("div", "", attemptAt ? `${reason} · ${attemptAt}` : reason));
+    parts.push(errorBox);
+  } else if (missing) {
+    const noteBox = node("div", "selection-note");
+    noteBox.append(node("strong", "", "Chưa rõ từ MarineTraffic"));
+    const reason = formatAttemptReason(vessel.latest_attempt_error);
+    const attemptAt = formatDateTime(vessel.latest_attempt_at);
+    noteBox.append(node("div", "", attemptAt ? `${reason} · ${attemptAt}` : reason));
+    parts.push(noteBox);
+  }
+  parts.push(point, ageNode(vessel), node("div", "muted small-text", time), actions);
+  if (state.confirmDeleteMmsi === vessel.mmsi) {
+    const confirmBox = node("div", "selection-confirm");
+    const label = vesselName(vessel);
+    confirmBox.append(node("div", "", `Xóa ${label} khỏi danh sách?`));
+    const confirmActions = node("div", "row");
+    const confirmBtn = button("Xác nhận xóa", async () => {
+      confirmBtn.disabled = true;
+      cancelBtn.disabled = true;
+      try {
+        await api("/api/vessels/delete", {mmsi: vessel.mmsi});
+        state.confirmDeleteMmsi = null;
+        state.selected = null;
+        state.vessels = state.vessels.filter(v => v.mmsi !== vessel.mmsi);
+        updateHeaderCounts(state.vessels);
+        renderPanel();
+        renderMap();
+        renderSelection();
+        setMessage(`Đã xóa ${label} khỏi danh sách.`);
+        await refresh();
+      } catch (error) {
+        confirmBtn.disabled = false;
+        cancelBtn.disabled = false;
+        setMessage(error.message, true);
+      }
+    }, "small btn-danger");
+    const cancelBtn = button("Hủy", () => {
+      state.confirmDeleteMmsi = null;
+      renderSelection();
+    }, "small");
+    confirmActions.append(confirmBtn, cancelBtn);
+    confirmBox.append(confirmActions);
+    parts.push(confirmBox);
+  }
+  el.replaceChildren(...parts);
+}
+
+function renderJobs(panel) {
+  $("list-count").textContent = `${state.jobs.filter(job => ["queued", "running"].includes(job.status)).length} yêu cầu đang xử lý`;
+  if (!state.jobs.length) panel.append(node("p", "empty", "Chưa có yêu cầu."));
+  for (const job of state.jobs) {
+    const card = node("article", "job");
+    const header = node("div", "row");
+    const target = job.kind === "scheduled" ? "Toàn bộ danh sách theo dõi" :
+      job.mmsi ? `${job.target} · ${job.mmsi}` : job.target;
+    const kind = job.kind === "scheduled" ? "Lượt định kỳ 15 phút" :
+      job.kind === "lookup" ? "Tra cứu MarineTraffic" : "Lấy vị trí";
+    header.append(node("strong", "", target),
+      node("span", "muted small-text", jobLabel[job.status]));
+    card.append(header, node("span", "muted small-text", kind));
+    if (job.error) card.append(node("span", "notice is-error small-text", job.error));
+    if (job.kind === "position" && job.status === "done") card.append(button("Xem vị trí", () => selectVessel(job.target)));
+    if (job.kind === "lookup" && job.status === "done") {
+      for (const candidate of job.result || []) {
+        const label = `${candidate.name || "Tàu"} · ${candidate.mmsi || `shipid ${candidate.shipid}`}`;
+        const item = button("", () => previewLookupCandidate({...candidate, preview_job_id: job.id}, true), "small job-candidate");
+        item.append(node("div", "", label));
+        const coords = position(candidate);
+        if (coords) {
+          const meta = node("div", "candidate-meta");
+          meta.append(node("span", "coordinate", coords.map(n => n.toFixed(5)).join(", ")), ageNode(candidate));
+          item.append(meta);
+        } else if (candidate.position_error) {
+          item.append(node("div", "candidate-err", `Chưa lấy được tọa độ: ${candidate.position_error}`));
+        } else {
+          item.append(node("div", "candidate-meta", "Chưa có tọa độ xem trước"));
+        }
+        card.append(item);
+      }
+    }
+    panel.append(card);
+  }
+}
+
+function renderPanel() {
+  const panel = $("sidebar-list");
+  panel.replaceChildren();
+  $("filter-bar").hidden = state.tab === "jobs";
+  updateFilterCounts();
+  if (state.tab === "jobs") { renderJobs(panel); return; }
+  const query = $("search").value.trim();
+  const list = baseVessels().filter(matchesFilter);
+  list.sort((a, b) => (Date.parse(b.position_read_at) || 0) - (Date.parse(a.position_read_at) || 0));
+  $("list-count").textContent = `${list.length} tàu${query || state.filter !== "all" ? " khớp" : ""}`;
+  if (!list.length) panel.append(node("p", "empty", "Không tìm thấy tàu trong danh sách."));
+  for (const vessel of list) {
+    const failed = isFetchFailed(vessel);
+    const missing = isSourceMissing(vessel);
+    const cardClass = failed ? "ship failed" : missing ? "ship source-missing" : "ship";
+    const card = button("", () => selectVessel(vessel.mmsi), cardClass);
+    card.dataset.mmsi = vessel.mmsi;
+    card.setAttribute("aria-pressed", vessel.mmsi === state.selected);
+    const first = node("div", "row");
+    const head = node("span", "ship-head");
+    const dot = node("span", `dot ${failed ? "failed" : missing ? "unknown" : ageBand(signalAge(vessel.ais_position_epoch_ms))}`);
+    dot.setAttribute("aria-hidden", "true");
+    head.append(dot, node("strong", "ship-name", vesselName(vessel)));
+    first.append(head, node("small", "", vessel.mmsi));
+    const second = node("div", "row");
+    const coords = position(vessel);
+    second.append(node("small", "coordinate", coords ? coords.map(n => n.toFixed(4)).join(", ") : "Chưa có tọa độ"), ageNode(vessel));
+    card.append(first, second);
+    if (failed) {
+      card.append(node("div", "fetch-error", `Lỗi hệ thống: ${formatAttemptReason(vessel.latest_attempt_error)}`));
+    } else if (missing) {
+      card.append(node("div", "source-note", `MarineTraffic: ${formatAttemptReason(vessel.latest_attempt_error)}`));
+    }
+    panel.append(card);
+  }
+}
+
+function updateHeaderCounts(vessels) {
+  const total = vessels.length;
+  const hasEpoch = vessels.filter(v => Number.isFinite(v.ais_position_epoch_ms)).length;
+  const failedCount = vessels.filter(isFetchFailed).length;
+  const missingCount = vessels.filter(isSourceMissing).length;
+  $("tracked").textContent = `${total}`;
+  $("ais-count").textContent = `${hasEpoch} / ${total}${failedCount ? ` · ${failedCount} lỗi` : ""}${missingCount ? ` · ${missingCount} chưa rõ từ MT` : ""}`;
+}
+
+let dataSignature;
+let refreshing = false;
+async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const [vessels, runs, jobs] = await Promise.all([api("/api/vessels?all=1&view=ui"), api("/api/runs"), api("/api/jobs")]);
+    updateHeaderCounts(vessels);
+    const fullRun = runs.find(run => run.vessel_count === vessels.length);
+    const run = fullRun || runs[0];
+    $("last-run-label").textContent = fullRun ? "Lượt toàn danh sách" : "Lần thu thập cuối";
+    $("last-run").textContent = run ? `${dateTime.format(new Date(run.collected_at))} · ${run.ok_count}/${run.vessel_count} tàu` : "Chưa có";
+    $("server-status").textContent = `Kết nối server · ${clock.format(new Date())}`;
+    const signature = JSON.stringify([vessels.map(({ais_age_hours, ...vessel}) => vessel), jobs]);
+    if (signature !== dataSignature) {
+      state.vessels = vessels;
+      state.jobs = jobs;
+      renderPanel(); renderMap(); renderSelection();
+      if (!initialFitDone && map && map.getSource("vessels") && vessels.some(v => position(v) !== null)) {
+        initialFitDone = true;
+        fitMap();
+      }
+      dataSignature = signature;
+    }
+    if (state.pendingLookupJobId != null) {
+      const pendingJob = jobs.find(job => String(job.id) === String(state.pendingLookupJobId));
+      if (pendingJob?.status === "done") {
+        state.pendingLookupJobId = null;
+        if (Array.isArray(pendingJob.result) && pendingJob.result.length > 0) {
+          const candidate = pendingJob.result.find(item => position(item) !== null) || pendingJob.result[0];
+          previewLookupCandidate({...candidate, preview_job_id: pendingJob.id}, true);
+        }
+      } else if (pendingJob?.status === "error") {
+        state.pendingLookupJobId = null;
+      }
+    }
+  } catch {
+    $("server-status").textContent = "Mất kết nối server · đang thử lại";
+  } finally { refreshing = false; }
+}
+
+function addImportRow(vessel = {}) {
+  if ($("import-fields").children.length >= 1000) return;
+  const row = node("div", "fields");
+  for (const [key, label] of [["mmsi", "MMSI"], ["name", "Tên tàu"], ["shipid", "Shipid hoặc link MarineTraffic"]]) {
+    const input = node("input");
+    input.name = key;
+    input.value = vessel[key] || "";
+    input.setAttribute("aria-label", label);
+    if (key === "mmsi") input.inputMode = "numeric";
+    row.append(input);
+  }
+  $("import-fields").append(row);
+}
+
+function invalidatePreview() {
+  state.preview = false;
+  $("preview-list").replaceChildren();
+  $("save-import").disabled = true;
+  $("save-and-crawl").disabled = true;
+}
+
+function openImport(vessel) {
+  state.importPreviewJobId = (vessel && position(vessel) && Number.isInteger(Number(vessel.preview_job_id)) && Number(vessel.preview_job_id) > 0) ? Number(vessel.preview_job_id) : null;
+  $("import-fields").replaceChildren();
+  addImportRow(vessel);
+  addImportRow();
+  $("import-csv").value = "";
+  $("import-file").value = "";
+  setImportMessage("");
+  invalidatePreview();
+  $("import-dialog").showModal();
+}
+
+function importData() {
+  const rows = [...$("import-fields").children].map(row => Object.fromEntries(
+    [...row.querySelectorAll("input")].map(input => [input.name, input.value.trim()]),
+  )).filter(row => Object.values(row).some(Boolean));
+  return {rows, csv: $("import-csv").value};
+}
+
+async function preview() {
+  const panel = $("preview-list");
+  invalidatePreview();
+  try {
+    const {rows} = await api("/api/import/preview", importData());
+    for (const row of rows) {
+      const ident = [row.name, row.mmsi, row.shipid].filter(Boolean).join(" · ");
+      panel.append(node("div", "preview-row", `${ident || `Dòng ${row.line}`} — ${row.error || "Sẵn sàng lưu"}`));
+    }
+    const ready = rows.filter(row => row.status === "ready").length;
+    const lookupCount = rows.filter(row => row.status === "lookup").length;
+    setImportMessage(rows.length ? `${ready} sẵn sàng · ${lookupCount} cần tra cứu · ${rows.length - ready - lookupCount} bỏ qua` : "Chưa có dòng để nhập.");
+    state.preview = ready + lookupCount > 0;
+    $("save-import").disabled = !state.preview;
+    $("save-and-crawl").disabled = !ready;
+  } catch (error) { setImportMessage(error.message, true); }
+}
+
+async function saveImport(crawl) {
+  if (!state.preview) return;
+  state.preview = false;
+  $("save-import").disabled = true;
+  $("save-and-crawl").disabled = true;
+  try {
+    const payload = {...importData(), crawl};
+    if (state.importPreviewJobId != null) payload.preview_job_id = state.importPreviewJobId;
+    const res = await api("/api/import", payload);
+    const {saved, jobs} = res;
+    const seededNote = res.seeded > 0 ? " Đã dùng luôn tọa độ xem trước (không cần cào lại)." : "";
+    if (seededNote) setImportMessage(seededNote.trim());
+    if ((res.jobs?.length || 0) > 0) wakeExtension();
+    $("import-dialog").close();
+    state.importPreviewJobId = null;
+    state.previewCandidate = null;
+    clearPreviewPin();
+    setTab(jobs.length ? "jobs" : "all");
+    setMessage(`Đã lưu ${saved.length} tàu.${seededNote}${jobs.length ? ` ${jobs.length} yêu cầu gửi tới Chrome.` : ""}`);
+    await refresh();
+  } catch (error) { setImportMessage(error.message, true); }
+}
+
+function updateLookupState() {
+  $("lookup").disabled = !$("search").value.trim() && !$("search-name").value.trim();
+}
+$("search").addEventListener("input", () => {
+  updateLookupState();
+  if (state.tab === "jobs") setTab("all");
+  else renderPanel();
+});
+$("search-name").addEventListener("input", updateLookupState);
+$("lookup").addEventListener("click", () => {
+  const main = $("search").value.trim();
+  const compareName = $("search-name").value.trim();
+  if (/^\d{9}$/.test(main) && compareName) {
+    lookup({name: compareName, mmsi: main});
+  } else if (main && /^\d{9}$/.test(compareName)) {
+    lookup({name: main, mmsi: compareName});
+  } else if (main && compareName) {
+    setMessage("Khi nhập 2 ô, hãy nhập MMSI 9 số ở ô trái và tên tàu đối chiếu ở ô phải.", true);
+  } else if (compareName) {
+    lookup({query: compareName});
+  } else if (main) {
+    lookup({query: main});
+  }
+});
+document.querySelectorAll("[data-tab]").forEach(el => el.addEventListener("click", () => setTab(el.dataset.tab)));
+document.querySelectorAll("[data-filter]").forEach(el => el.addEventListener("click", () => setFilter(el.dataset.filter)));
+$("open-import").addEventListener("click", () => openImport());
+$("close-import").addEventListener("click", () => $("import-dialog").close());
+$("add-row").addEventListener("click", () => addImportRow());
+$("import-fields").addEventListener("input", () => {
+  state.importPreviewJobId = null;
+  invalidatePreview();
+});
+$("import-csv").addEventListener("input", () => {
+  state.importPreviewJobId = null;
+  invalidatePreview();
+});
+$("import-file").addEventListener("change", async event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  if (file.size > 1_000_000) { setImportMessage("Tệp CSV quá lớn.", true); return; }
+  $("import-csv").value = await file.text();
+  await preview();
+});
+$("preview-import").addEventListener("click", preview);
+$("save-import").addEventListener("click", () => saveImport(false));
+$("save-and-crawl").addEventListener("click", () => saveImport(true));
+$("fit-map").addEventListener("click", fitMap);
+$("style-switcher")?.addEventListener("click", event => {
+  const btn = event.target.closest("[data-style]");
+  if (!btn || btn.disabled) return;
+  setMapStyle(btn.dataset.style);
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) { ageTick(); refresh(); }
+});
+initMap();
+refresh();
+setInterval(refresh, 10000);
+setInterval(ageTick, 1000);

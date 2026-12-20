@@ -1,4 +1,17 @@
-# MVP server local theo dõi tàu
+# Theo dõi tàu MarineTraffic
+
+Bắt đầu với [bộ nhớ dự án](MEMORY.md), [hướng dẫn vận hành](docs/VAN-HANH.md)
+và [tiện ích Chrome](chrome-extension-tau/README.md).
+
+Server Python xếp lượt thu thập khi khởi động và tiếp tục mỗi 15 phút. Tiện ích Chrome
+chính nhận lượt, đọc vị trí của dấu tàu và gửi dữ liệu về [AIS Hub](http://127.0.0.1:8770/).
+Server nhận yêu cầu tra cứu, nhập tàu, lấy vị trí ngay và tự nạp tệp dự phòng từ Downloads.
+Chạy từ gốc dự án bằng `python -B -u app.py serve --port 8770 --watch-minutes 5`.
+
+## Tài liệu MVP cũ để đối chiếu
+
+Phần dưới ghi lại phương án ban đầu. Lịch Muse, cổng, nhịp đồng bộ và quy tắc
+ingest hiện hành nằm trong [hướng dẫn vận hành](docs/VAN-HANH.md).
 
 Server + database chạy hoàn toàn trên máy local, **chỉ dùng thư viện chuẩn
 Python 3.10+** (không cần `pip install` gì thêm): `http.server` + SQLite.

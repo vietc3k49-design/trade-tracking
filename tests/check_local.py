@@ -1,0 +1,703 @@
+"""Replay 4 recorded markers into a temporary SQLite database on an ephemeral port."""
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+import json
+import math
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+
+BASE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BASE))
+import app
+
+def main():
+    with TemporaryDirectory(prefix="trade-tracking-") as tmp:
+        app.DB_PATH = Path(tmp) / "test.db"
+        os.environ["INGEST_TOKEN"] = "test-only"
+        with ThreadingHTTPServer(("127.0.0.1", 0), app.Handler) as srv:
+            thread = Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                subprocess.run(["node", "tests/replay.cjs", str(srv.server_port)],
+                               cwd=BASE, timeout=30, check=True)
+            finally:
+                srv.shutdown()
+                thread.join()
+        db = sqlite3.connect(app.DB_PATH)
+        try:
+            assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            assert db.execute("SELECT count(*) FROM observations").fetchone()[0] == 4
+            assert db.execute("SELECT count(*) FROM collection_runs").fetchone()[0] == 1
+            print("OK: 2 submissions, 1 run, 4 observations, temporary DB only")
+        finally:
+            db.close()
+    check_latest_attempt_and_progress()
+    check_lookup_preview()
+    check_batch_v2414()
+    check_unlimited_and_delete()
+    check_map_config_and_name_backfill()
+
+
+def _http_json(url, payload=None, token=None):
+    headers = {}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["X-Ingest-Token"] = token
+    req = Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+    with urlopen(req, timeout=10) as resp:
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+def check_latest_attempt_and_progress():
+    token = "test-only"
+    with TemporaryDirectory(prefix="trade-tracking-attempt-") as tmp:
+        app.DB_PATH = Path(tmp) / "test.db"
+        os.environ["INGEST_TOKEN"] = token
+        conn = app.connect()
+        try:
+            with conn:
+                app.upsert_vessel(conn, {"mmsi": "574001111", "name": "VESSEL A", "tracking": True})
+                app.upsert_vessel(conn, {"mmsi": "574002222", "name": "VESSEL B", "tracking": True})
+        finally:
+            conn.close()
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), app.Handler) as srv:
+            base = f"http://127.0.0.1:{srv.server_port}"
+            thread = Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # 1a. Initial ok observations for A and B
+                t1 = "2026-12-20T01:00:00+00:00"
+                a_read_t1 = "2026-12-20T00:59:00+00:00"
+                b_read_t1 = "2026-12-20T00:59:30+00:00"
+                status, _ = _http_json(f"{base}/api/ingest", {
+                    "run_id": "run-1",
+                    "collected_at": t1,
+                    "vessels": [
+                        {"mmsi": "574001111", "status": "ok", "lat": 10.1234, "lon": 106.5678,
+                         "position_read_at": a_read_t1},
+                        {"mmsi": "574002222", "status": "ok", "lat": 11.1111, "lon": 107.2222,
+                         "position_read_at": b_read_t1},
+                    ],
+                }, token=token)
+                assert status == 200
+
+                status, vessels = _http_json(f"{base}/api/vessels")
+                assert status == 200
+                by_mmsi = {v["mmsi"]: v for v in vessels}
+                for mmsi in ("574001111", "574002222"):
+                    assert by_mmsi[mmsi]["last_fetch_failed"] is False
+                    assert by_mmsi[mmsi]["latest_attempt_status"] == "ok"
+                    assert by_mmsi[mmsi]["latest_attempt_error"] is None
+
+                # 1b. Newer failed observation for A while B succeeds
+                t2 = "2026-12-20T01:15:00+00:00"
+                b_read_t2 = "2026-12-20T01:14:30+00:00"
+                status, _ = _http_json(f"{base}/api/ingest", {
+                    "run_id": "run-2",
+                    "collected_at": t2,
+                    "vessels": [
+                        {"mmsi": "574001111", "status": "error", "lat": None, "lon": None,
+                         "error": "Vessel is Out-of-Range"},
+                        {"mmsi": "574002222", "status": "ok", "lat": 11.5555, "lon": 107.6666,
+                         "position_read_at": b_read_t2},
+                    ],
+                }, token=token)
+                assert status == 200
+
+                status, vessels = _http_json(f"{base}/api/vessels")
+                assert status == 200
+                by_mmsi = {v["mmsi"]: v for v in vessels}
+                va, vb = by_mmsi["574001111"], by_mmsi["574002222"]
+                assert va["lat"] == 10.1234 and va["lon"] == 106.5678
+                assert va["position_read_at"] == a_read_t1
+                assert va["last_fetch_failed"] is True
+                assert va["latest_attempt_status"] == "error"
+                assert va["latest_attempt_error"] == "Vessel is Out-of-Range"
+                assert va["latest_attempt_at"] == t2
+                assert vb["last_fetch_failed"] is False
+                assert vb["latest_attempt_status"] == "ok"
+                assert vb["latest_attempt_error"] is None
+                assert vb["lat"] == 11.5555 and vb["lon"] == 107.6666
+
+                # 1c. Late older failed observation for B after B's newer ok
+                t_old = "2026-12-20T01:05:00+00:00"
+                status, _ = _http_json(f"{base}/api/ingest", {
+                    "run_id": "run-late-old",
+                    "collected_at": t_old,
+                    "vessels": [
+                        {"mmsi": "574002222", "status": "error", "lat": None, "lon": None,
+                         "error": "Late timeout"},
+                    ],
+                }, token=token)
+                assert status == 200
+
+                status, vessels = _http_json(f"{base}/api/vessels")
+                assert status == 200
+                vb = {v["mmsi"]: v for v in vessels}["574002222"]
+                assert vb["last_fetch_failed"] is False
+                assert vb["latest_attempt_status"] == "ok"
+                assert vb["latest_attempt_error"] is None
+                assert vb["lat"] == 11.5555 and vb["lon"] == 107.6666
+
+                # 2. POST /api/jobs/progress: legacy and enriched payloads (with control/newline chars)
+                status, body = _http_json(f"{base}/api/jobs/progress", {
+                    "done": 2, "total": 10, "ok": 1, "errors": 1,
+                }, token=token)
+                assert status == 200 and body == {"ok": True}
+
+                status, body = _http_json(f"{base}/api/jobs/progress", {
+                    "done": 3, "total": 10, "ok": 2, "errors": 1,
+                    "current_vessel": "VESSEL A\r\n\x00\x07 (574001111)",
+                    "last_error": "Vessel is\nOut-of-Range\t\x1b[31m",
+                    "reason": "scheduled\r\nretry",
+                }, token=token)
+                assert status == 200 and body == {"ok": True}
+            finally:
+                srv.shutdown()
+                thread.join()
+        print("OK: latest_attempt fields and progress API verified")
+
+
+def check_lookup_preview():
+    token = "test-only"
+    with TemporaryDirectory(prefix="trade-tracking-lookup-") as tmp:
+        app.DB_PATH = Path(tmp) / "test.db"
+        os.environ["INGEST_TOKEN"] = token
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), app.Handler) as srv:
+            base = f"http://127.0.0.1:{srv.server_port}"
+            thread = Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # 1. Queue lookup job
+                status, body = _http_json(f"{base}/api/jobs/lookup", {"query": "PREVIEW VESSEL"})
+                assert status in (200, 202)
+                assert isinstance(body.get("jobs"), list) and len(body["jobs"]) == 1
+                job_id = body["jobs"][0]
+                assert isinstance(job_id, int)
+
+                # 2. Claim lookup job
+                status, claim_body = _http_json(f"{base}/api/jobs/claim", {}, token=token)
+                assert status == 200
+                claimed = claim_body.get("jobs", [])
+                assert len(claimed) == 1
+                assert claimed[0]["id"] == job_id
+                assert claimed[0]["kind"] == "lookup"
+
+                # 3. Finish lookup job with 2 candidates (one with valid coords, one with error)
+                pos_read_at = "2026-12-20T01:00:00+00:00"
+                ais_age_read_at = "2026-12-20T01:00:10+00:00"
+                ais_age_seconds = 120
+                err_msg = "timeout: khong co dau tau duy nhat"
+                status, fin_body = _http_json(f"{base}/api/jobs/finish", {
+                    "id": job_id,
+                    "candidates": [
+                        {
+                            "shipid": "1234567",
+                            "mmsi": "574009001",
+                            "name": "PREVIEW ONE",
+                            "lat": 10.7626,
+                            "lon": 106.6602,
+                            "coordinate_source": "marinetraffic_map",
+                            "position_read_at": pos_read_at,
+                            "ais_age_seconds_at_read": ais_age_seconds,
+                            "ais_age_read_at": ais_age_read_at,
+                        },
+                        {
+                            "shipid": "7654321",
+                            "mmsi": "574009002",
+                            "name": "PREVIEW TWO",
+                            "lat": None,
+                            "lon": None,
+                            "position_error": err_msg,
+                        },
+                    ],
+                }, token=token)
+                assert status == 200 and fin_body == {"ok": True}
+
+                # Verify GET /api/jobs returns both candidates cleanly
+                status, jobs = _http_json(f"{base}/api/jobs")
+                assert status == 200
+                job = next(j for j in jobs if j["id"] == job_id)
+                assert job["status"] == "done"
+                by_sid = {c["shipid"]: c for c in job["result"]}
+                assert len(by_sid) == 2
+
+                c1 = by_sid["1234567"]
+                assert c1["lat"] == 10.7626 and c1["lon"] == 106.6602
+                assert c1["coordinate_source"] == "marinetraffic_map"
+                assert c1["position_read_at"] == pos_read_at
+                assert c1["ais_age_seconds_at_read"] == ais_age_seconds
+                assert c1["ais_age_read_at"] == ais_age_read_at
+                assert isinstance(c1["ais_position_epoch_ms"], (int, float))
+                assert math.isfinite(c1["ais_position_epoch_ms"])
+                assert c1["position_error"] is None
+
+                c2 = by_sid["7654321"]
+                assert c2["lat"] is None and c2["lon"] is None
+                assert c2["ais_position_epoch_ms"] is None
+                assert c2["position_error"] == err_msg
+            finally:
+                srv.shutdown()
+                thread.join()
+
+        # 4. Verify zero rows added to vessels and observations
+        db = sqlite3.connect(app.DB_PATH)
+        try:
+            assert db.execute("SELECT count(*) FROM vessels").fetchone()[0] == 0
+            assert db.execute("SELECT count(*) FROM observations").fetchone()[0] == 0
+        finally:
+            db.close()
+        print("OK: lookup coordinate preview verified (0 vessels/observations written)")
+
+
+def _http_raw(url, payload=None, token=None, raw_body=None):
+    headers = {}
+    data = None
+    if raw_body is not None:
+        data = raw_body
+        headers["Content-Type"] = "application/json"
+    elif payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if token is not None:
+        headers["X-Ingest-Token"] = token
+    req = Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+    try:
+        with urlopen(req, timeout=10) as resp:
+            return resp.status, dict(resp.headers.items()), resp.read()
+    except HTTPError as err:
+        return err.code, dict(err.headers.items()), err.read()
+
+
+def check_batch_v2414():
+    token = "test-only"
+    ui_keys = {
+        "mmsi", "name", "shipid", "lat", "lon", "tracking",
+        "ais_position_epoch_ms", "position_read_at", "last_fetch_failed",
+        "latest_attempt_status", "latest_attempt_error", "latest_attempt_at",
+    }
+    with TemporaryDirectory(prefix="trade-tracking-v2414-") as tmp:
+        app.DB_PATH = Path(tmp) / "test.db"
+        os.environ["INGEST_TOKEN"] = token
+        app.SHUTDOWN_EVENT.clear()
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), app.Handler) as srv:
+            base = f"http://127.0.0.1:{srv.server_port}"
+            thread = Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # 1. Security/cache headers on JSON endpoints, /favicon.ico 204, malformed non-dict JSON
+                status, headers, raw = _http_raw(f"{base}/health")
+                assert status == 200
+                hdrs = {k.lower(): v for k, v in headers.items()}
+                assert hdrs.get("x-content-type-options") == "nosniff"
+                assert hdrs.get("cache-control") == "no-store"
+
+                status, _, raw = _http_raw(f"{base}/favicon.ico")
+                assert status == 204 and raw == b""
+
+                status, headers, raw = _http_raw(f"{base}/api/import", raw_body=b'["not-a-dict"]')
+                assert status == 400
+                hdrs = {k.lower(): v for k, v in headers.items()}
+                assert hdrs.get("x-content-type-options") == "nosniff"
+                assert hdrs.get("cache-control") == "no-store"
+                err_text = raw.decode("utf-8")
+                err_body = json.loads(err_text)
+                assert isinstance(err_body, dict) and isinstance(err_body.get("error"), str) and err_body["error"]
+                for forbidden in ("TypeError", "AttributeError", "Traceback"):
+                    assert forbidden not in err_text
+
+                # 3. /api/import with preview_job_id seeds observation & skips redundant position job
+                status, body = _http_json(f"{base}/api/jobs/lookup", {"query": "SEEDED VESSEL"})
+                assert status in (200, 202)
+                preview_job_id = body["jobs"][0]
+
+                status, claim_body = _http_json(f"{base}/api/jobs/claim", {}, token=token)
+                assert status == 200 and len(claim_body["jobs"]) == 1
+
+                pos_read_at = "2026-12-20T01:00:00+00:00"
+                status, fin_body = _http_json(f"{base}/api/jobs/finish", {
+                    "id": preview_job_id,
+                    "candidates": [{
+                        "shipid": "2233445",
+                        "mmsi": "574009101",
+                        "name": "SEEDED VESSEL",
+                        "lat": 10.5,
+                        "lon": 106.5,
+                        "coordinate_source": "marinetraffic_map",
+                        "position_read_at": pos_read_at,
+                    }],
+                }, token=token)
+                assert status == 200 and fin_body == {"ok": True}
+
+                status, imp = _http_json(f"{base}/api/import", {
+                    "preview_job_id": preview_job_id,
+                    "crawl": True,
+                    "rows": [{"mmsi": "574009101", "name": "SEEDED VESSEL", "shipid": "2233445"}],
+                })
+                assert status == 200
+                assert imp["seeded"] == 1
+                assert imp["jobs"] == []
+
+                # Forged client lat/lon when preview_job_id is absent or invalid
+                status, imp_no_id = _http_json(f"{base}/api/import", {
+                    "crawl": False,
+                    "rows": [{
+                        "mmsi": "574009102", "name": "FORGED ONE", "shipid": "2233446",
+                        "lat": 20.1234, "lon": 108.5678,
+                    }],
+                })
+                assert status == 200 and imp_no_id["seeded"] == 0
+
+                status, imp_bad_id = _http_json(f"{base}/api/import", {
+                    "preview_job_id": 999999,
+                    "crawl": False,
+                    "rows": [{
+                        "mmsi": "574009103", "name": "FORGED TWO", "shipid": "2233447",
+                        "lat": 21.1234, "lon": 109.5678,
+                    }],
+                })
+                assert status == 200 and imp_bad_id["seeded"] == 0
+
+                # 2. GET /api/vessels?all=1&view=ui vs GET /api/vessels?all=1
+                status, headers, raw = _http_raw(f"{base}/api/vessels?all=1&view=ui")
+                assert status == 200
+                hdrs = {k.lower(): v for k, v in headers.items()}
+                assert hdrs.get("x-content-type-options") == "nosniff"
+                assert hdrs.get("cache-control") == "no-store"
+                ui_vessels = json.loads(raw.decode("utf-8"))
+                assert len(ui_vessels) == 3
+                for v in ui_vessels:
+                    assert set(v.keys()) == ui_keys
+
+                status, full_vessels = _http_json(f"{base}/api/vessels?all=1")
+                assert status == 200 and len(full_vessels) == 3
+                for v in full_vessels:
+                    for legacy_key in ("flag", "speed_kn", "eta"):
+                        assert legacy_key in v
+
+                # 4. POST /api/jobs/wait: timeout, early wake, token enforcement
+                status, wait_body = _http_json(f"{base}/api/jobs/wait", {"timeout": 0.3}, token=token)
+                assert status == 200 and wait_body == {"wake": False}
+
+                def _queue_later():
+                    time.sleep(0.1)
+                    _http_json(f"{base}/api/jobs/lookup", {"query": "WAKE TEST"})
+
+                t0 = time.monotonic()
+                bg = Thread(target=_queue_later, daemon=True)
+                bg.start()
+                status, wake_body = _http_json(f"{base}/api/jobs/wait", {"timeout": 5.0}, token=token)
+                elapsed = time.monotonic() - t0
+                bg.join(timeout=5)
+                assert status == 200
+                assert wake_body == {"wake": True}
+                assert set(wake_body.keys()) == {"wake"}
+                assert elapsed < 1.0, f"Expected wake in < 1.0s, took {elapsed:.3f}s"
+
+                status_missing, _, _ = _http_raw(f"{base}/api/jobs/wait", payload={"timeout": 0.1})
+                assert status_missing == 403
+                status_wrong, _, _ = _http_raw(f"{base}/api/jobs/wait", payload={"timeout": 0.1}, token="wrong-token")
+                assert status_wrong == 403
+            finally:
+                srv.shutdown()
+                thread.join()
+
+        db = sqlite3.connect(app.DB_PATH)
+        try:
+            assert db.execute("SELECT count(*) FROM jobs WHERE kind='position'").fetchone()[0] == 0
+            assert db.execute("SELECT count(*) FROM observations WHERE mmsi='574009101'").fetchone()[0] == 1
+            assert db.execute("SELECT count(*) FROM observations WHERE mmsi IN ('574009102','574009103')").fetchone()[0] == 0
+        finally:
+            db.close()
+        print("OK: batch v2414 (headers, favicon, view=ui, preview seed, jobs/wait) verified")
+
+
+def check_unlimited_and_delete():
+    token = "test-only"
+    orig_vessels_txt = app.VESSELS_TXT
+    with TemporaryDirectory(prefix="trade-tracking-unlimited-") as tmp:
+        app.DB_PATH = Path(tmp) / "test.db"
+        os.environ["INGEST_TOKEN"] = token
+        rows = [
+            {"mmsi": f"574100{i:03d}", "name": f"UNLIM {i:03d}", "shipid": str(9000000 + i)}
+            for i in range(1, 106)
+        ]
+        target_mmsi = "574100105"
+        target_name = "UNLIM 105"
+
+        # 1. Unlimited tracking: import 105 vessels in two batches (<=100 rows/batch)
+        conn = app.connect()
+        try:
+            with conn:
+                r1 = app.add_import(conn, {"rows": rows[:60], "crawl": False})
+                r2 = app.add_import(conn, {"rows": rows[60:], "crawl": False})
+            assert len(r1["saved"]) == 60 and len(r2["saved"]) == 45
+            assert all(item["tracking"] is True for item in r1["saved"] + r2["saved"])
+            assert conn.execute("SELECT count(*) FROM vessels WHERE tracking=1").fetchone()[0] == 105
+            assert len(app.tracking_list(conn)) == 105
+
+            # 2. add_import re-enables an existing tracking=0 vessel to tracking=1
+            with conn:
+                conn.execute("UPDATE vessels SET tracking=0 WHERE mmsi=?", ("574100001",))
+            assert conn.execute("SELECT tracking FROM vessels WHERE mmsi=?", ("574100001",)).fetchone()[0] == 0
+            with conn:
+                re_res = app.add_import(conn, {"rows": [rows[0]], "crawl": False})
+            assert re_res["saved"][0]["tracking"] is True
+            assert conn.execute("SELECT tracking FROM vessels WHERE mmsi=?", ("574100001",)).fetchone()[0] == 1
+
+            # 3. enable_all_tracking(conn) enables all tracking=0 vessels and returns exact count
+            with conn:
+                conn.execute(
+                    "UPDATE vessels SET tracking=0 WHERE mmsi IN ('574100002','574100003','574100004')"
+                )
+            with conn:
+                updated = app.enable_all_tracking(conn)
+            assert updated == 3
+            assert conn.execute("SELECT count(*) FROM vessels WHERE tracking=0").fetchone()[0] == 0
+            with conn:
+                assert app.enable_all_tracking(conn) == 0
+
+            # Seed an observation and a queued position job for target_mmsi before delete test
+            t_seed = "2026-12-20T01:00:00+00:00"
+            app.ingest_payload(conn, {
+                "run_id": "run-before-delete",
+                "collected_at": t_seed,
+                "vessels": [{
+                    "mmsi": target_mmsi, "name": target_name, "shipid": "9000105",
+                    "status": "ok", "lat": 10.5, "lon": 106.5, "position_read_at": t_seed,
+                }],
+            })
+            with conn:
+                app.queue_job(conn, "position", target_mmsi)
+            assert conn.execute("SELECT count(*) FROM observations WHERE mmsi=?", (target_mmsi,)).fetchone()[0] == 1
+            assert conn.execute(
+                "SELECT count(*) FROM jobs WHERE kind='position' AND target=? AND status='queued'",
+                (target_mmsi,),
+            ).fetchone()[0] == 1
+        finally:
+            conn.close()
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), app.Handler) as srv:
+            base = f"http://127.0.0.1:{srv.server_port}"
+            thread = Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # GET /api/vessels returns all 105
+                status, vessels = _http_json(f"{base}/api/vessels")
+                assert status == 200 and len(vessels) == 105
+
+                # 4. Security/cache headers on GET / and GET /dashboard.js
+                for path in ("/", "/dashboard.js"):
+                    status, headers, _ = _http_raw(f"{base}{path}")
+                    assert status == 200
+                    hdrs = {k.lower(): v for k, v in headers.items()}
+                    assert hdrs.get("x-content-type-options") == "nosniff"
+                    assert hdrs.get("cache-control") == "no-store"
+
+                # 5. POST /api/tracking works for vessel #105 without 100-limit rejection
+                status, tr_off = _http_json(f"{base}/api/tracking", {"mmsi": target_mmsi, "tracking": False})
+                assert status == 200 and tr_off.get("tracking") is False
+                status, tr_on = _http_json(f"{base}/api/tracking", {"mmsi": target_mmsi, "tracking": True})
+                assert status == 200 and tr_on.get("tracking") is True
+
+                # 6. POST /api/vessels/delete: 400 invalid, 404 missing, 200 valid
+                status, _, _ = _http_raw(f"{base}/api/vessels/delete", payload={"mmsi": "abc"})
+                assert status == 400
+                status, _, _ = _http_raw(f"{base}/api/vessels/delete", payload={"mmsi": "999999999"})
+                assert status == 404
+                status, del_body = _http_json(f"{base}/api/vessels/delete", {"mmsi": target_mmsi})
+                assert status == 200
+                assert del_body == {"deleted": target_mmsi, "name": target_name}
+
+                # Verify DB state after delete + anti-resurrection + re-add
+                tmp_txt = Path(tmp) / "danh-sach-tau.txt"
+                tmp_txt.write_text(f"{target_mmsi} | {target_name} | 9000105\n", encoding="utf-8")
+                app.VESSELS_TXT = tmp_txt
+                conn = app.connect()
+                try:
+                    assert conn.execute("SELECT 1 FROM vessels WHERE mmsi=?", (target_mmsi,)).fetchone() is None
+                    assert conn.execute("SELECT count(*) FROM observations WHERE mmsi=?", (target_mmsi,)).fetchone()[0] == 0
+                    assert conn.execute(
+                        "SELECT count(*) FROM jobs WHERE kind='position' AND target=? AND status='queued'",
+                        (target_mmsi,),
+                    ).fetchone()[0] == 0
+                    assert conn.execute("SELECT 1 FROM deleted_vessels WHERE mmsi=?", (target_mmsi,)).fetchone() is not None
+
+                    # 7. Anti-resurrection via load_vessel_list and save_run
+                    app.load_vessel_list(conn)
+                    assert conn.execute("SELECT 1 FROM vessels WHERE mmsi=?", (target_mmsi,)).fetchone() is None
+
+                    t_after = "2026-12-20T01:30:00+00:00"
+                    with conn:
+                        app.save_run(conn, {
+                            "run_id": "run-after-delete",
+                            "collected_at": t_after,
+                            "vessels": [{
+                                "mmsi": target_mmsi, "name": target_name, "shipid": "9000105",
+                                "status": "ok", "lat": 10.6, "lon": 106.6, "position_read_at": t_after,
+                            }],
+                        }, "run-after-delete", t_after, app.timestamp(t_after))
+                    assert conn.execute("SELECT 1 FROM vessels WHERE mmsi=?", (target_mmsi,)).fetchone() is None
+                    assert conn.execute("SELECT count(*) FROM observations WHERE mmsi=?", (target_mmsi,)).fetchone()[0] == 0
+
+                    # 8. Re-add after delete via add_import
+                    with conn:
+                        readd = app.add_import(conn, {"rows": [rows[-1]], "crawl": False})
+                    assert readd["saved"] == [{"mmsi": target_mmsi, "tracking": True}]
+                    assert conn.execute("SELECT 1 FROM deleted_vessels WHERE mmsi=?", (target_mmsi,)).fetchone() is None
+                    assert conn.execute("SELECT tracking FROM vessels WHERE mmsi=?", (target_mmsi,)).fetchone()[0] == 1
+                finally:
+                    app.VESSELS_TXT = orig_vessels_txt
+                    conn.close()
+
+                # GET /api/vessels includes the re-added vessel again (105 total)
+                status, vessels_after = _http_json(f"{base}/api/vessels")
+                assert status == 200 and len(vessels_after) == 105
+                assert any(v["mmsi"] == target_mmsi for v in vessels_after)
+            finally:
+                srv.shutdown()
+                thread.join()
+        print("OK: unlimited tracking, delete + anti-resurrection, re-add, and UI headers verified")
+
+
+def check_map_config_and_name_backfill():
+    real_names = (
+        "VNL RUBY",
+        "P4 TH TRANG A37E3",
+        "SANG 2 CAO 1 C22 C35",
+        "TÀU KIỂM NGƯ 01",
+        "DUNG CHIEN 68",
+        "TAU 01",
+        "VESSEL 123",
+    )
+    fake_names = (
+        "",
+        None,
+        "574014414",
+        "Tàu · 574014414",
+        "Vessel",
+        "Tàu 574014414",
+    )
+    for name in real_names:
+        assert app.is_real_vessel_name(name, "574014414") is True, f"Expected real name: {name!r}"
+    for name in fake_names:
+        assert app.is_real_vessel_name(name, "574014414") is False, f"Expected non-real name: {name!r}"
+
+    assert "MarineTraffic Chrome extension (profile chinh)" in app.CHROME_RUN_SOURCES
+    assert "MarineTraffic Chrome extension (priority)" in app.CHROME_RUN_SOURCES
+
+    with TemporaryDirectory(prefix="trade-tracking-map-name-") as tmp:
+        app.DB_PATH = Path(tmp) / "test.db"
+        os.environ["INGEST_TOKEN"] = "test-only"
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), app.Handler) as srv:
+            port = srv.server_port
+            thread = Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                expected_has_token = bool(app.load_mapbox_token())
+                conn_http = HTTPConnection("127.0.0.1", port, timeout=10)
+                try:
+                    conn_http.request("GET", "/api/map-config", headers={"Host": f"127.0.0.1:{port}"})
+                    resp = conn_http.getresponse()
+                    raw = resp.read()
+                    hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                    assert resp.status == 200
+                    assert hdrs.get("x-content-type-options") == "nosniff"
+                    assert hdrs.get("cache-control") == "no-store"
+                    body = json.loads(raw.decode("utf-8"))
+                    assert isinstance(body.get("has_token"), bool)
+                    assert body["has_token"] is expected_has_token
+
+                    orig_mapbox = os.environ.get("MAPBOX_TOKEN")
+                    try:
+                        os.environ["MAPBOX_TOKEN"] = "test-mapbox-placeholder"
+                        conn_http.request("GET", "/api/map-config", headers={"Host": f"127.0.0.1:{port}"})
+                        resp_tok = conn_http.getresponse()
+                        body_tok = json.loads(resp_tok.read().decode("utf-8"))
+                        assert resp_tok.status == 200
+                        assert body_tok.get("has_token") is True
+                    finally:
+                        if orig_mapbox is None:
+                            os.environ.pop("MAPBOX_TOKEN", None)
+                        else:
+                            os.environ["MAPBOX_TOKEN"] = orig_mapbox
+
+                    conn_http.request("GET", "/api/map-config", headers={"Host": "evil.example"})
+                    resp_bad = conn_http.getresponse()
+                    resp_bad.read()
+                    assert resp_bad.status == 403
+                finally:
+                    conn_http.close()
+            finally:
+                srv.shutdown()
+                thread.join()
+
+        conn = app.connect()
+        try:
+            with conn:
+                # upsert_vessel: keep existing real name on empty/None/MMSI/placeholder
+                app.upsert_vessel(conn, {"mmsi": "574014414", "name": "VNL RUBY", "tracking": True})
+                for bad in fake_names:
+                    app.upsert_vessel(conn, {"mmsi": "574014414", "name": bad, "tracking": True})
+                    row = conn.execute("SELECT name FROM vessels WHERE mmsi=?", ("574014414",)).fetchone()
+                    assert row["name"] == "VNL RUBY", f"Overwrote real name with {bad!r}"
+
+                # upsert_vessel: fill missing name when incoming is real
+                app.upsert_vessel(conn, {"mmsi": "574014415", "name": None, "tracking": True})
+                app.upsert_vessel(conn, {"mmsi": "574014415", "name": "DUNG CHIEN 68", "tracking": True})
+                assert conn.execute("SELECT name FROM vessels WHERE mmsi=?", ("574014415",)).fetchone()["name"] == "DUNG CHIEN 68"
+
+                # save_run: backfill missing "" / None with real name, keep existing real name
+                app.upsert_vessel(conn, {"mmsi": "574014421", "name": "", "tracking": True})
+                app.upsert_vessel(conn, {"mmsi": "574014422", "name": None, "tracking": True})
+
+                t1 = "2026-12-20T02:00:00+00:00"
+                app.save_run(conn, {
+                    "run_id": "run-backfill-1",
+                    "collected_at": t1,
+                    "vessels": [
+                        {"mmsi": "574014421", "name": "TAU 01", "status": "ok",
+                         "lat": 10.1, "lon": 106.1, "position_read_at": t1},
+                        {"mmsi": "574014422", "name": "TÀU KIỂM NGƯ 01", "status": "ok",
+                         "lat": 10.2, "lon": 106.2, "position_read_at": t1},
+                    ],
+                }, "run-backfill-1", t1, app.timestamp(t1))
+                assert conn.execute("SELECT name FROM vessels WHERE mmsi=?", ("574014421",)).fetchone()["name"] == "TAU 01"
+                assert conn.execute("SELECT name FROM vessels WHERE mmsi=?", ("574014422",)).fetchone()["name"] == "TÀU KIỂM NGƯ 01"
+
+                for idx, incoming in enumerate(("OTHER REAL NAME", "", None, "Vessel", "574014421"), start=2):
+                    tx = f"2026-12-20T02:0{idx}:00+00:00"
+                    run_id = f"run-backfill-{idx}"
+                    app.save_run(conn, {
+                        "run_id": run_id,
+                        "collected_at": tx,
+                        "vessels": [{
+                            "mmsi": "574014421", "name": incoming, "status": "ok",
+                            "lat": 10.3, "lon": 106.3, "position_read_at": tx,
+                        }],
+                    }, run_id, tx, app.timestamp(tx))
+                    assert conn.execute("SELECT name FROM vessels WHERE mmsi=?", ("574014421",)).fetchone()["name"] == "TAU 01", (
+                        f"save_run overwrote existing real name with {incoming!r}"
+                    )
+        finally:
+            conn.close()
+    print("OK: map-config, name validation/backfill, and CHROME_RUN_SOURCES verified")
+
+
+if __name__ == "__main__":
+    main()

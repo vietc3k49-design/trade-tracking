@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AIS Hub — Xem trước Mapbox GL JS</title>
+  <link href="https://api.mapbox.com/mapbox-gl-js/v3.9.4/mapbox-gl.css" rel="stylesheet">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b1421;
+      --panel: #111e30;
+      --line: #293c53;
+      --muted: #a1b2c8;
+      --ink: #edf4fc;
+      --aqua: #69dded;
+      --green: #43dfaa;
+      --gold: #f9c55c;
+      --old: #ff8480;
+      --error: #ff3b3b;
+      --surface: rgba(17, 30, 48, 0.92);
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--ink);
+      font: 14px/1.45 system-ui, "Segoe UI", sans-serif;
+      overflow: hidden;
+    }
+
+    body {
+      display: flex;
+      flex-direction: column;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 16px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--line);
+      flex-shrink: 0;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--aqua);
+      background: rgba(105, 221, 237, 0.12);
+      border: 1px solid rgba(105, 221, 237, 0.3);
+      white-space: nowrap;
+    }
+
+    .header-meta {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-size: 12.5px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    #vessel-count {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    main {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: minmax(310px, 365px) minmax(0, 1fr);
+    }
+
+    aside {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background: var(--panel);
+      border-right: 1px solid var(--line);
+    }
+
+    .sidebar-controls {
+      padding: 12px;
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    #search {
+      width: 100%;
+      padding: 8px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      color: var(--ink);
+      font: inherit;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+
+    #search::placeholder {
+      color: var(--muted);
+    }
+
+    #search:focus {
+      border-color: var(--aqua);
+    }
+
+    #filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    #filter-bar button {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--line);
+      background: rgba(11, 20, 33, 0.7);
+      color: var(--muted);
+      font: 12px/1.2 inherit;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }
+
+    #filter-bar button:hover {
+      color: var(--ink);
+      border-color: #3d5675;
+    }
+
+    #filter-bar button[aria-pressed="true"] {
+      background: rgba(105, 221, 237, 0.16);
+      color: var(--aqua);
+      border-color: rgba(105, 221, 237, 0.55);
+    }
+
+    #filter-bar button[data-filter="failed"][aria-pressed="true"] {
+      background: rgba(255, 59, 59, 0.16);
+      color: var(--error);
+      border-color: rgba(255, 59, 59, 0.55);
+    }
+
+    #filter-bar .count {
+      font-variant-numeric: tabular-nums;
+      opacity: 0.85;
+      font-weight: 600;
+    }
+
+    #vessel-list {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .ship {
+      width: 100%;
+      text-align: left;
+      padding: 9px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: rgba(11, 20, 33, 0.55);
+      color: var(--ink);
+      font: inherit;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    .ship:hover {
+      background: rgba(25, 44, 68, 0.7);
+      border-color: #3d5675;
+    }
+
+    .ship.active {
+      background: rgba(105, 221, 237, 0.14);
+      border-color: var(--aqua);
+      box-shadow: inset 3px 0 0 var(--aqua);
+    }
+
+    .ship.failed {
+      border-color: rgba(255, 59, 59, 0.45);
+      background: rgba(255, 59, 59, 0.08);
+    }
+
+    .ship.failed.active {
+      border-color: var(--error);
+      box-shadow: inset 3px 0 0 var(--error);
+    }
+
+    .ship.source-missing {
+      border-style: dashed;
+      opacity: 0.82;
+    }
+
+    .ship-head, .ship-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .ship-name {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-weight: 600;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .ship-meta {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      display: inline-block;
+      flex-shrink: 0;
+      background: var(--muted);
+    }
+
+    .dot.fresh { background: var(--green); }
+    .dot.aging { background: var(--gold); }
+    .dot.stale { background: var(--old); }
+    .dot.unknown { background: var(--muted); }
+    .dot.failed { background: var(--error); }
+
+    .fetch-error {
+      margin-top: 2px;
+      font-size: 11.5px;
+      color: var(--error);
+    }
+
+    .source-note {
+      margin-top: 2px;
+      font-size: 11.5px;
+      color: var(--gold);
+    }
+
+    .map-wrap {
+      position: relative;
+      min-width: 0;
+      min-height: 0;
+      background: var(--bg);
+    }
+
+    #map {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
+
+    #map-error {
+      position: absolute;
+      inset: 16px;
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 20px;
+      border-radius: 12px;
+      background: rgba(11, 20, 33, 0.92);
+      border: 1px solid rgba(255, 59, 59, 0.5);
+      color: var(--ink);
+      backdrop-filter: blur(6px);
+    }
+
+    #map-error:empty {
+      display: none;
+    }
+
+    .overlay-card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      backdrop-filter: blur(8px);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+    }
+
+    #style-switcher {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      z-index: 10;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-width: 240px;
+    }
+
+    .switcher-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .switcher-divider {
+      height: 1px;
+      background: var(--line);
+      margin: 2px 0;
+    }
+
+    #style-switcher button {
+      padding: 5px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--line);
+      background: rgba(11, 20, 33, 0.78);
+      color: var(--muted);
+      font: 12px/1.2 inherit;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }
+
+    #style-switcher button:hover {
+      color: var(--ink);
+      border-color: #3d5675;
+    }
+
+    #style-switcher button[aria-pressed="true"] {
+      background: rgba(105, 221, 237, 0.18);
+      color: var(--aqua);
+      border-color: rgba(105, 221, 237, 0.6);
+      font-weight: 600;
+    }
+
+    #style-switcher .action-btn {
+      color: var(--ink);
+      background: rgba(23, 41, 64, 0.85);
+    }
+
+    #style-switcher .action-btn:hover {
+      border-color: var(--aqua);
+      color: var(--aqua);
+    }
+
+    #selection {
+      position: absolute;
+      left: 12px;
+      bottom: 42px;
+      z-index: 10;
+      width: min(340px, calc(100% - 24px));
+      padding: 12px 14px;
+    }
+
+    #selection:empty {
+      display: none;
+    }
+
+    .selection-error {
+      margin-top: 6px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: rgba(255, 59, 59, 0.14);
+      border: 1px solid rgba(255, 59, 59, 0.4);
+      color: #ff9c9c;
+      font-size: 12px;
+    }
+
+    .selection-note {
+      margin-top: 6px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: rgba(249, 197, 92, 0.12);
+      border: 1px solid rgba(249, 197, 92, 0.35);
+      color: var(--gold);
+      font-size: 12px;
+    }
+
+    .btn-close {
+      border: 1px solid var(--line);
+      background: transparent;
+      color: var(--muted);
+      border-radius: 6px;
+      width: 26px;
+      height: 26px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font: 15px/1 inherit;
+      cursor: pointer;
+    }
+
+    .btn-close:hover {
+      color: var(--ink);
+      border-color: var(--aqua);
+    }
+
+    .legend {
+      position: absolute;
+      right: 12px;
+      bottom: 30px;
+      z-index: 10;
+      padding: 8px 10px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 12px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+
+    /* Mapbox GL dark theme overrides */
+    .mapboxgl-popup-content {
+      background: var(--panel);
+      color: var(--ink);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 10px 12px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      font: 13px/1.4 system-ui, "Segoe UI", sans-serif;
+    }
+
+    .mapboxgl-popup-close-button {
+      color: var(--muted);
+      font-size: 16px;
+      padding: 2px 6px;
+    }
+
+    .mapboxgl-popup-close-button:hover {
+      color: var(--ink);
+      background: transparent;
+    }
+
+    .mapboxgl-popup-anchor-top .mapboxgl-popup-tip { border-bottom-color: var(--panel); }
+    .mapboxgl-popup-anchor-bottom .mapboxgl-popup-tip { border-top-color: var(--panel); }
+    .mapboxgl-popup-anchor-left .mapboxgl-popup-tip { border-right-color: var(--panel); }
+    .mapboxgl-popup-anchor-right .mapboxgl-popup-tip { border-left-color: var(--panel); }
+    .mapboxgl-popup-anchor-top-left .mapboxgl-popup-tip,
+    .mapboxgl-popup-anchor-top-right .mapboxgl-popup-tip { border-bottom-color: var(--panel); }
+    .mapboxgl-popup-anchor-bottom-left .mapboxgl-popup-tip,
+    .mapboxgl-popup-anchor-bottom-right .mapboxgl-popup-tip { border-top-color: var(--panel); }
+
+    .mapboxgl-ctrl-group {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+    }
+
+    .mapboxgl-ctrl-group button {
+      background: transparent;
+      color: var(--ink);
+    }
+
+    .mapboxgl-ctrl-group button + button {
+      border-top: 1px solid var(--line);
+    }
+
+    .mapboxgl-ctrl-group button:hover {
+      background: rgba(105, 221, 237, 0.14);
+    }
+
+    .mapboxgl-ctrl-group .mapboxgl-ctrl-icon {
+      filter: invert(0.9);
+    }
+
+    .mapboxgl-ctrl-attrib {
+      background: rgba(11, 20, 33, 0.72) !important;
+      color: var(--muted) !important;
+      font-size: 11px;
+    }
+
+    .mapboxgl-ctrl-attrib a {
+      color: var(--aqua) !important;
+    }
+
+    @media (max-width: 740px) {
+      html, body {
+        overflow: auto;
+      }
+
+      header {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 6px;
+      }
+
+      main {
+        grid-template-columns: 1fr;
+        grid-template-rows: minmax(48vh, 52vh) minmax(320px, 1fr);
+      }
+
+      aside {
+        order: 2;
+        border-right: none;
+        border-top: 1px solid var(--line);
+      }
+
+      .map-wrap {
+        order: 1;
+        min-height: 48vh;
+      }
+
+      #style-switcher {
+        max-width: calc(100% - 24px);
+      }
+
+      .legend {
+        display: none;
+      }
+    }
+  </style>
+  <script src="https://api.mapbox.com/mapbox-gl-js/v3.9.4/mapbox-gl.js" defer></script>
+  <script src="/preview.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>AIS Hub — Xem trước Mapbox GL JS</h1>
+      <span class="badge">Cổng test · Chỉ đọc (không đụng 8770)</span>
+    </div>
+    <div class="header-meta">
+      <span id="vessel-count">0 tàu</span>
+      <span id="sync-status">Đang tải…</span>
+    </div>
+  </header>
+
+  <main>
+    <aside aria-label="Danh sách tàu">
+      <div class="sidebar-controls">
+        <input
+          id="search"
+          type="search"
+          placeholder="Tìm tên tàu hoặc MMSI"
+          aria-label="Tìm tên tàu hoặc MMSI"
+          autocomplete="off"
+        >
+        <div id="filter-bar" role="group" aria-label="Lọc trạng thái tàu">
+          <button type="button" data-filter="all" aria-pressed="true">Tất cả <span class="count">0</span></button>
+          <button type="button" data-filter="fresh" aria-pressed="false">&lt; 1h <span class="count">0</span></button>
+          <button type="button" data-filter="aging" aria-pressed="false">1–6h <span class="count">0</span></button>
+          <button type="button" data-filter="stale" aria-pressed="false">&gt; 6h <span class="count">0</span></button>
+          <button type="button" data-filter="unknown" aria-pressed="false">Chưa rõ <span class="count">0</span></button>
+          <button type="button" data-filter="failed" aria-pressed="false">Lỗi <span class="count">0</span></button>
+        </div>
+      </div>
+      <div id="vessel-list" role="list" aria-label="Kết quả tàu"></div>
+    </aside>
+
+    <section class="map-wrap" aria-label="Bản đồ tàu">
+      <div id="map"></div>
+      <div id="map-error" role="alert"></div>
+
+      <div id="style-switcher" class="overlay-card" role="region" aria-label="Chuyển kiểu bản đồ và góc nhìn">
+        <div class="switcher-group" role="group" aria-label="Kiểu bản đồ">
+          <button type="button" data-style="satellite" aria-pressed="true">Vệ tinh (Mapbox)</button>
+          <button type="button" data-style="satellite-streets" aria-pressed="false">Vệ tinh + Đường</button>
+          <button type="button" data-style="dark" aria-pressed="false">Bản đồ tối</button>
+          <button type="button" data-style="light" aria-pressed="false">Bản đồ sáng</button>
+          <button type="button" data-style="esri" aria-pressed="false">Esri cũ (so sánh)</button>
+        </div>
+        <div class="switcher-divider" aria-hidden="true"></div>
+        <div class="switcher-group" role="group" aria-label="Thao tác nhanh">
+          <button type="button" id="btn-fit" class="action-btn">Hiện tất cả</button>
+          <button type="button" id="btn-vungtau" class="action-btn">Zoom Vũng Tàu</button>
+        </div>
+      </div>
+
+      <div id="selection" class="overlay-card" aria-live="polite"></div>
+
+      <div class="legend overlay-card" aria-label="Chú thích trạng thái">
+        <span class="legend-item"><span class="dot fresh"></span>Dưới 1 giờ</span>
+        <span class="legend-item"><span class="dot aging"></span>1–6 giờ</span>
+        <span class="legend-item"><span class="dot stale"></span>Trên 6 giờ</span>
+        <span class="legend-item"><span class="dot unknown"></span>Chưa rõ</span>
+        <span class="legend-item"><span class="dot failed"></span>Lỗi hệ thống</span>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

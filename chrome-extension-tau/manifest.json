@@ -1,0 +1,36 @@
+{
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Theo doi tau"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://127.0.0.1:8770/*"
+      ],
+      "js": [
+        "wake-bridge.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "description": "Doc toa do danh sach tau tren MarineTraffic trong Chrome that, gui JSON ve server local 127.0.0.1:8770",
+  "host_permissions": [
+    "http://127.0.0.1:8770/*",
+    "https://api.github.com/*",
+    "https://www.marinetraffic.com/*"
+  ],
+  "manifest_version": 3,
+  "name": "Theo doi tau MarineTraffic",
+  "permissions": [
+    "tabs",
+    "alarms",
+    "storage",
+    "scripting",
+    "downloads"
+  ],
+  "version": "2.4.16"
+}

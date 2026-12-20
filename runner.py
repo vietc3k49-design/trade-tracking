@@ -3,9 +3,9 @@
 Runner chay lien tuc tren may local cho he thong theo doi tau.
 
 Hai che do:
-1. cron-github (mac dinh, mien phi): lich crawl nam trong Muse, Muse ghi
-   JSON vao repo GitHub private; runner nay moi gio git pull + nap database,
-   dong thoi phuc vu web local. Khong can API key nao.
+1. cron-github (mac dinh, mien phi): Chrome gui JSON truc tiep den server local.
+   Muse co the kich hoat Chrome bang trigger trong repo GitHub private.
+   Runner phuc vu web, git pull va nap cac tep du phong tu data/inbox.
 2. useapi (tuy chon, tra phi ben thu ba): runner tu goi Muse qua useapi.net
    moi gio, yeu cau Muse chia subagent doc MarineTraffic theo lo tau, nhan
    JSON ve, nap database. Can bien moi truong USEAPI_TOKEN.
@@ -41,7 +41,7 @@ def load_config() -> dict:
         "interval_minutes": 60,
         "batch_size": 5,
         "host": "127.0.0.1",
-        "port": 8765,
+        "port": 8770,
         "git_pull": True,
     }
     if CONFIG_FILE.exists():

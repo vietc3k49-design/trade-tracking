@@ -1,0 +1,14 @@
+# Local runtime and historical tests
+__pycache__/
+*.py[cod]
+/data/vessels.db*
+/data/inbox/*.json
+/local-history/
+.env
+.env.*
+*.log
+*.local.json
+*.sqlite*
+*.db-*
+*.pem
+*.key
