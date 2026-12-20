@@ -47,7 +47,7 @@ kết quả theo tên và đọc hồ sơ công khai để đối chiếu MMSI. 
 theo MMSI rồi đối chiếu tên. Khi điền cả hai, chỉ một hồ sơ xác minh được cả tên
 và MMSI mới xuất hiện để chọn trong mục **Yêu cầu**. Chọn **Kiểm tra Ship ID** trên
 một tàu đã lưu để gửi lại yêu cầu tra cứu bằng định danh đang có. Hộp
-**Thêm tàu** nhận nhiều dòng hoặc CSV có các cột `mmsi,name,shipid`, trong đó có thể
+**Thêm tàu** nhận nhiều dòng hoặc CSV có các cột `mmsi,name,shipid` (thêm `group,label` nếu muốn), trong đó có thể
 dùng link MarineTraffic ở cột `shipid`. Dùng **Lưu và lấy vị trí ngay** để gửi yêu cầu
 cho các dòng đã xác định được tàu. Giao diện gồm 2 tab (**Tất cả** | **Yêu cầu**): tab
 **Yêu cầu** hiển thị kết quả từng yêu cầu; giới hạn 100 tàu đã được gỡ bỏ và mọi tàu thêm
@@ -61,8 +61,11 @@ Mỗi dòng trong hộp **Thêm tàu vào AIS Hub** có thêm ô **Nhóm** (Tự
 Container / Others) và ô **Nhãn riêng (Others)**, chỉ nhập được khi chọn Others, tối đa 60 ký tự.
 Chọn nhóm ở đây tương đương bấm **Sửa nhãn** sau khi lưu. Để **Tự động** thì server gom nhóm
 theo nhãn loại tàu công khai của MarineTraffic. Dòng thiếu shipid phải tra cứu MarineTraffic
-trước nên nhóm chưa được lưu; chọn lại nhóm sau khi tra cứu xong. CSV dán vào không có cột
-nhóm, chọn nhóm trên từng dòng sau khi dán. `POST /api/import` nhận thêm hai trường tùy chọn
+trước nên nhóm chưa được lưu; chọn lại nhóm sau khi tra cứu xong. CSV dán vào hoặc tải
+lên nhận thêm hai cột cuối tùy chọn: `mmsi,name,shipid,group,label` (tên cột có thể viết `nhóm`,
+`nhãn riêng`). Cột nhóm nhận mã (`barge`, `bulk`, `container`, `other`) hoặc tên tiếng Việt
+(Sà lan, Tàu rời, Container, Others), không phân biệt hoa thường và dấu. Có nhãn riêng mà để
+trống nhóm thì hiểu là Others; nhãn riêng đi kèm nhóm khác Others bị báo lỗi. `POST /api/import` nhận thêm hai trường tùy chọn
 `group` và `label` trên mỗi phần tử `rows`; không gửi thì hoạt động như cũ.
 
 Tuổi AIS trên bản đồ tính từ nhãn công khai tại thời điểm đọc và đồng hồ hiện tại.

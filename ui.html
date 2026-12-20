@@ -93,7 +93,7 @@ dialog{background:var(--panel);color:var(--ink);border:1px solid var(--line);bor
  <div id="import-fields"></div>
  <button class="small" id="add-row">Thêm dòng</button>
  <p><label>Tệp CSV<input type="file" accept=".csv,text/csv" id="import-file"></label></p>
- <label>Dán CSV hoặc danh sách tên / MMSI<textarea id="import-csv" rows="3" placeholder="mmsi,name,shipid"></textarea></label>
+ <label>Dán CSV hoặc danh sách tên / MMSI. Hai cột cuối (nhóm, nhãn riêng) có thể bỏ trống.<textarea id="import-csv" rows="3" placeholder="mmsi,name,shipid,group,label&#10;457583000,DONG HO,408596,Others,Tàu khách&#10;574000222,MAU SA LAN,1000002,Sà lan"></textarea></label>
  <div id="import-message" class="small-text notice" role="status"></div>
  <div id="preview-list"></div>
  <footer><button id="preview-import">Xem trước</button><button id="save-import" disabled>Lưu danh sách</button><button id="save-and-crawl" class="primary" disabled>Lưu và lấy vị trí ngay</button></footer>

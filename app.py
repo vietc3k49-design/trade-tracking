@@ -759,6 +759,23 @@ def ship_id(value):
     return value if re.fullmatch(r"[1-9][0-9]{0,12}", value) else None
 
 
+IMPORT_COLUMNS = ("mmsi", "name", "shipid", "group", "label")
+IMPORT_HEADER_ALIASES = {"nhom": "group", "nhan": "label", "nhan rieng": "label", "ten": "name", "ten tau": "name"}
+# Tên nhóm người dùng hay gõ trong CSV; mã nhóm gốc vẫn dùng được.
+IMPORT_GROUP_ALIASES = {
+    "container": "container", "cong": "container", "tau cong": "container", "tau container": "container",
+    "bulk": "bulk", "roi": "bulk", "tau roi": "bulk",
+    "barge": "barge", "sa lan": "barge", "xa lan": "barge",
+    "other": "other", "others": "other", "khac": "other",
+}
+
+
+def fold_text(value):
+    """Bỏ dấu, hạ chữ thường, gom khoảng trắng để so tên cột và tên nhóm."""
+    text = unicodedata.normalize("NFD", str(value).replace("đ", "d").replace("Đ", "D"))
+    return " ".join("".join(ch for ch in text if not unicodedata.combining(ch)).casefold().split())
+
+
 def parse_import(text):
     rows = csv.reader(io.StringIO(text.lstrip("\ufeff")), strict=True)
     columns = None
@@ -766,8 +783,9 @@ def parse_import(text):
         parts = [part.strip() for part in row]
         if not any(parts):
             continue
-        if line == 1 and set(p.lower() for p in parts) <= {"mmsi", "name", "shipid"}:
-            columns = [p.lower() for p in parts]
+        header = [IMPORT_HEADER_ALIASES.get(fold_text(p), p.lower()) for p in parts]
+        if line == 1 and set(header) <= set(IMPORT_COLUMNS):
+            columns = header
             continue
         if columns:
             if len(parts) > len(columns):
@@ -776,8 +794,8 @@ def parse_import(text):
             yield {"line": line, **dict(zip(columns, parts))}
         elif len(parts) == 1 and not parts[0].isdigit():
             yield {"line": line, "name": parts[0]}
-        elif len(parts) <= 3:
-            yield {"line": line, **dict(zip(("mmsi", "name", "shipid"), parts))}
+        elif len(parts) <= len(IMPORT_COLUMNS):
+            yield {"line": line, **dict(zip(IMPORT_COLUMNS, parts))}
         else:
             yield {"line": line, "invalid": True}
 
@@ -805,6 +823,10 @@ def preview_import(conn, payload):
             label = clean_manual_label(row.get("label"))
         except ValueError as exc:
             group_error = str(exc)
+        if isinstance(group, str):
+            group = IMPORT_GROUP_ALIASES.get(fold_text(group), group)
+        if group is None and label:
+            group = "other"  # Có nhãn riêng mà không ghi nhóm thì hiểu là Others.
         if group is not None and not (isinstance(group, str) and group in VESSEL_GROUPS):
             group, group_error = None, "Nhóm tàu không hợp lệ."
         elif label and group != "other":

@@ -11,7 +11,8 @@ Chạy từ gốc dự án bằng `python -B -u app.py serve --port 8770 --watch
 Hộp **Thêm tàu vào AIS Hub** có ô **Nhóm** (Tự động / Sà lan / Tàu rời / Container / Others)
 và ô **Nhãn riêng (Others)** trên mỗi dòng, tương đương bấm **Sửa nhãn** sau khi lưu. Để
 **Tự động** thì server gom nhóm theo nhãn MarineTraffic. Dòng thiếu shipid cần chọn lại nhóm
-sau khi tra cứu. `POST /api/import` nhận thêm `group`, `label` tùy chọn trên mỗi phần tử `rows`.
+sau khi tra cứu. CSV nhận thêm hai cột cuối tùy chọn `group,label` (ví dụ
+`457583000,DONG HO,408596,Others,Tàu khách`). `POST /api/import` nhận thêm `group`, `label` tùy chọn trên mỗi phần tử `rows`.
 Chi tiết ở [hướng dẫn vận hành](docs/VAN-HANH.md).
 
 ## Tài liệu MVP cũ để đối chiếu

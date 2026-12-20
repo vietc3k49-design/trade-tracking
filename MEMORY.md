@@ -191,7 +191,8 @@ Cập nhật ngày 20/12/2026 theo giờ Việt Nam. Thư mục làm việc là 
 - **Hộp "Thêm tàu" có ô Nhóm và Nhãn riêng (Others)** (người dùng hỏi ~17:20 ngày 20/12/2026): `/api/import`
   và `/api/them-tau` nhận thêm `group`, `label` tùy chọn trên mỗi dòng; `add_import` gọi `set_vessel_group`
   cho dòng "ready". Không gửi thì như cũ. Dòng thiếu shipid (phải tra cứu) KHÔNG lưu nhóm, giao diện có ghi
-  chú; CSV không có cột nhóm. Đã thử trên DB tạm cổng 8772 và trên bản sao DB thật. Backend cần khởi động lại
+  chú. CSV nhận thêm 2 cột cuối tùy chọn `group,label` (người dùng yêu cầu ~18:00 cùng ngày): tên cột và tên
+  nhóm viết tiếng Việt được (`IMPORT_GROUP_ALIASES`, `fold_text`), có nhãn mà trống nhóm thì là Others. Đã thử trên DB tạm cổng 8772 và trên bản sao DB thật. Backend cần khởi động lại
   server mới có hiệu lực (giao diện gửi `group` cho server cũ thì bị bỏ qua, không lỗi).
 - **Crawl không ghi đè nhãn chỉnh tay** (đã kiểm chứng bằng 3 lượt nạp thử trên bản sao DB): `save_run` và
   `upsert_vessel` chỉ ghi `vessel_type`; hai cột `vessel_*_manual` chỉ do `set_vessel_group` ghi.

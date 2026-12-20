@@ -90,7 +90,7 @@ def check_import_group():
                 {"mmsi": "574200003", "name": "BULK LABEL", "shipid": "9100003",
                  "group": "bulk", "label": "Nhãn riêng"},
                 {"mmsi": "574200004", "name": "BAD GROUP", "shipid": "9100004", "group": "tanker"},
-                {"mmsi": "574200005", "name": "BAD CASE", "shipid": "9100005", "group": "Bulk"},
+                {"mmsi": "574200005", "name": "BAD NAME", "shipid": "9100005", "group": "Tàu dầu"},
                 {"mmsi": "574200006", "name": "BAD TYPE", "shipid": "9100006", "group": ["bulk"]},
                 {"mmsi": "574200007", "name": "LONG LABEL", "shipid": "9100007",
                  "group": "other", "label": "x" * 61},
@@ -105,6 +105,37 @@ def check_import_group():
             assert [r["status"] for r in res["rows"]] == ["invalid"] * len(bad_rows)
             for bad in bad_rows:
                 assert not stored(conn, bad["mmsi"]), bad["mmsi"]
+
+            # CSV có cột nhóm và nhãn riêng: tên cột/tên nhóm tiếng Việt, nhãn không ghi nhóm -> Others
+            csv_text = ("mmsi,name,shipid,Nhóm,Nhãn riêng\n"
+                        "574200101,CSV KHACH,9200101,Others,  Tàu   khách \n"
+                        "574200102,CSV SA LAN,9200102,Sà lan,\n"
+                        "574200103,CSV ROI,9200103,tàu rời\n"
+                        "574200104,CSV CONG,9200104,CONTAINER,\n"
+                        "574200105,CSV NHAN,9200105,,Tàu kéo\n"
+                        "574200106,CSV TU DONG,9200106,,\n"
+                        "574200107,CSV SAI,9200107,Tàu dầu,\n"
+                        "574200108,CSV SAI NHAN,9200108,Sà lan,Nhãn thừa\n")
+            rows = app.preview_import(conn, {"csv": csv_text})
+            assert [(r["status"], r.get("group"), r.get("label")) for r in rows] == [
+                ("ready", "other", "Tàu khách"), ("ready", "barge", None), ("ready", "bulk", None),
+                ("ready", "container", None), ("ready", "other", "Tàu kéo"), ("ready", None, None),
+                ("invalid", None, None), ("invalid", None, None)], rows
+            # Không có dòng tiêu đề: 5 cột theo thứ tự; CSV 3 cột cũ vẫn như trước
+            rows = app.preview_import(conn, {"csv": "574200111,KHONG TIEU DE,9200111,other,Tàu cá\n"
+                                                    "574200112,BA COT,9200112\n"})
+            assert [(r["status"], r.get("group"), r.get("label")) for r in rows] == [
+                ("ready", "other", "Tàu cá"), ("ready", None, None)], rows
+            assert set(rows[1]) == {"line", "mmsi", "name", "shipid", "status", "error"}
+            assert [r["status"] for r in app.preview_import(conn, {"csv": "1,2,3,4,5,6\n"})] == ["invalid"]
+            with conn:
+                res = app.add_import(conn, {"csv": csv_text})
+            assert len(res["saved"]) == 6
+            assert manual(conn, "574200101") == ("other", "Tàu khách")
+            assert manual(conn, "574200103") == ("bulk", None)
+            assert manual(conn, "574200105") == ("other", "Tàu kéo")
+            assert manual(conn, "574200106") == (None, None)
+            assert not stored(conn, "574200107") and not stored(conn, "574200108")
 
             # Nhãn đúng 60 ký tự vẫn hợp lệ trong preview (không ghi DB)
             edge = app.preview_import(conn, {"rows": [
