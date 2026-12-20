@@ -1,4 +1,4 @@
-# Theo dõi tàu MarineTraffic v2.5.0
+# Theo dõi tàu MarineTraffic v2.5.1
 
 Tiện ích dành cho Chrome với Manifest V3. Mỗi lần chạy lấy tọa độ từ dấu tàu trên
 bản đồ công khai. Tên, MMSI và shipid lấy từ danh sách của AIS Hub. Từ v2.5.0 tiện ích
@@ -10,10 +10,10 @@ bản đồ công khai. Tên, MMSI và shipid lấy từ danh sách của AIS Hu
    Nếu dùng bản ZIP, chép các tệp bên trong thư mục `chrome-extension-tau`
    vào thư mục có `manifest.json` hiện tại, bao gồm `map-marker.js`, `public-search.js`
    và `vessel-type.js`.
-2. Vào `chrome://extensions`, tải lại **Theo doi tau MarineTraffic**. Kiểm tra phiên bản 2.5.0.
+2. Vào `chrome://extensions`, tải lại **Theo doi tau MarineTraffic**. Kiểm tra phiên bản 2.5.1 (từ bản này chỉ mở tối đa 3 tab song song).
 3. Chọn **Chạy ngay: test 4 tàu đầu**. Khi chạy xong, mở lại popup để xem
    tọa độ hoặc lý do lỗi của từng tàu. Nút này gửi kết quả qua cùng đường
-   với chu kỳ thường. Server xếp lượt đầu khi khởi động và tiếp tục mỗi 15 phút.
+   với chu kỳ thường. Server xếp lượt đầu khi khởi động và tiếp tục mỗi 60 phút.
    **Dừng chu kỳ đang chạy** dừng lượt hiện tại và đóng tab do tiện ích mở.
 
 ## Cách xác định tọa độ
@@ -53,7 +53,7 @@ bản đồ công khai. Tên, MMSI và shipid lấy từ danh sách của AIS Hu
 
 ## Lịch và dữ liệu
 
-- Server xếp lịch định kỳ 15 phút. Tiện ích nhận lượt từ AIS Hub khi Chrome mở.
+- Server xếp lịch định kỳ 60 phút. Tiện ích nhận lượt từ AIS Hub khi Chrome mở.
   Kết nối Muse cũ vẫn có thể chọn trong popup để nhận lịch theo trigger GitHub.
 - Tiện ích kiểm tra lượt định kỳ, yêu cầu tra cứu và lấy vị trí ngay từ AIS Hub mỗi phút.
   Kết quả yêu cầu giữ trạng thái trong tab **Yêu cầu** trên AIS Hub.

@@ -45,6 +45,144 @@ def main():
     check_unlimited_and_delete()
     check_map_config_and_name_backfill()
     check_vessel_type()
+    check_import_group()
+
+
+def check_import_group():
+    """Nhập tàu kèm nhóm/nhãn chỉnh tay tùy chọn (group, label) qua add_import và /api/import."""
+    with TemporaryDirectory(prefix="trade-tracking-import-group-") as tmp:
+        app.DB_PATH = Path(tmp) / "test.db"
+        os.environ["INGEST_TOKEN"] = "test-only"
+
+        def manual(conn, mmsi):
+            v = next(x for x in app.latest_vessels(conn, True) if x["mmsi"] == mmsi)
+            return v["vessel_group_manual"], v["vessel_label_manual"]
+
+        def stored(conn, mmsi):
+            return conn.execute("SELECT 1 FROM vessels WHERE mmsi=?", (mmsi,)).fetchone() is not None
+
+        conn = app.connect()
+        try:
+            # 1. group=other + nhãn có khoảng trắng thừa -> lưu nhóm và nhãn đã gom
+            with conn:
+                res = app.add_import(conn, {"crawl": False, "rows": [
+                    {"mmsi": "574200001", "name": "GROUP OTHER", "shipid": "9100001",
+                     "group": "other", "label": "  Tàu   hàng tổng hợp "},
+                ]})
+            row = res["rows"][0]
+            assert row["status"] == "ready" and row["error"] is None
+            assert row["group"] == "other" and row["label"] == "Tàu hàng tổng hợp"
+            assert res["saved"] == [{"mmsi": "574200001", "tracking": True}]
+            assert manual(conn, "574200001") == ("other", "Tàu hàng tổng hợp")
+
+            # 2. group=barge không nhãn
+            with conn:
+                res = app.add_import(conn, {"crawl": False, "rows": [
+                    {"mmsi": "574200002", "name": "GROUP BARGE", "shipid": "9100002", "group": "barge"},
+                ]})
+            row = res["rows"][0]
+            assert row["status"] == "ready" and row["group"] == "barge" and row["label"] is None
+            assert manual(conn, "574200002") == ("barge", None)
+
+            # 3. group=bulk kèm nhãn -> invalid, không lưu tàu
+            # 4. group lạ (chuỗi lạ, sai hoa thường, không phải chuỗi) -> invalid, không lưu tàu
+            bad_rows = [
+                {"mmsi": "574200003", "name": "BULK LABEL", "shipid": "9100003",
+                 "group": "bulk", "label": "Nhãn riêng"},
+                {"mmsi": "574200004", "name": "BAD GROUP", "shipid": "9100004", "group": "tanker"},
+                {"mmsi": "574200005", "name": "BAD CASE", "shipid": "9100005", "group": "Bulk"},
+                {"mmsi": "574200006", "name": "BAD TYPE", "shipid": "9100006", "group": ["bulk"]},
+                {"mmsi": "574200007", "name": "LONG LABEL", "shipid": "9100007",
+                 "group": "other", "label": "x" * 61},
+            ]
+            preview = app.preview_import(conn, {"rows": bad_rows})
+            assert [r["status"] for r in preview] == ["invalid"] * len(bad_rows), preview
+            assert all(isinstance(r["error"], str) and r["error"] for r in preview)
+            assert all("group" not in r and "label" not in r for r in preview), preview
+            with conn:
+                res = app.add_import(conn, {"crawl": False, "rows": bad_rows})
+            assert res["saved"] == [] and res["jobs"] == []
+            assert [r["status"] for r in res["rows"]] == ["invalid"] * len(bad_rows)
+            for bad in bad_rows:
+                assert not stored(conn, bad["mmsi"]), bad["mmsi"]
+
+            # Nhãn đúng 60 ký tự vẫn hợp lệ trong preview (không ghi DB)
+            edge = app.preview_import(conn, {"rows": [
+                {"mmsi": "574200008", "name": "EDGE LABEL", "shipid": "9100008",
+                 "group": "other", "label": "y" * 60},
+            ]})[0]
+            assert edge["status"] == "ready" and edge["label"] == "y" * 60
+            assert not stored(conn, "574200008")
+
+            # 5. Dòng không gửi group -> y như cũ, không có khóa group/label, không chỉnh tay
+            legacy_keys = {"line", "mmsi", "name", "shipid", "status", "error"}
+            with conn:
+                res = app.add_import(conn, {"crawl": False, "rows": [
+                    {"mmsi": "574200009", "name": "NO GROUP", "shipid": "9100009"},
+                    {"mmsi": "574200010", "name": "EMPTY GROUP", "shipid": "9100010", "group": "", "label": ""},
+                    {"mmsi": "574200011", "name": "NULL GROUP", "shipid": "9100011", "group": None, "label": None},
+                ]})
+            assert len(res["saved"]) == 3
+            for row in res["rows"]:
+                assert row["status"] == "ready"
+                assert set(row.keys()) == legacy_keys, row
+                assert manual(conn, row["mmsi"]) == (None, None)
+
+            # 6. Nhập lại tàu đã chỉnh tay mà không gửi group -> giữ nguyên nhóm/nhãn chỉnh tay
+            with conn:
+                res = app.add_import(conn, {"crawl": False, "rows": [
+                    {"mmsi": "574200001", "name": "GROUP OTHER", "shipid": "9100001"},
+                    {"mmsi": "574200002", "name": "GROUP BARGE", "shipid": "9100002"},
+                ]})
+            assert len(res["saved"]) == 2
+            assert all("group" not in r for r in res["rows"])
+            assert manual(conn, "574200001") == ("other", "Tàu hàng tổng hợp")
+            assert manual(conn, "574200002") == ("barge", None)
+
+            # Nhập lại có gửi group mới -> đổi nhóm và xóa nhãn cũ
+            with conn:
+                app.add_import(conn, {"crawl": False, "rows": [
+                    {"mmsi": "574200001", "name": "GROUP OTHER", "shipid": "9100001", "group": "container"},
+                ]})
+            assert manual(conn, "574200001") == ("container", None)
+        finally:
+            conn.close()
+
+        # 7. HTTP /api/import: một ca thành công, đọc lại qua /api/vessels
+        with ThreadingHTTPServer(("127.0.0.1", 0), app.Handler) as srv:
+            base = f"http://127.0.0.1:{srv.server_port}"
+            thread = Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                status, imp = _http_json(f"{base}/api/import", {
+                    "crawl": False,
+                    "rows": [
+                        {"mmsi": "574200020", "name": "HTTP OTHER", "shipid": "9100020",
+                         "group": "other", "label": " Sà lan   tự hành "},
+                        {"mmsi": "574200021", "name": "HTTP PLAIN", "shipid": "9100021"},
+                        {"mmsi": "574200022", "name": "HTTP BAD", "shipid": "9100022",
+                         "group": "container", "label": "Không hợp lệ"},
+                    ],
+                })
+                assert status == 200, imp
+                assert [r["status"] for r in imp["rows"]] == ["ready", "ready", "invalid"]
+                assert imp["rows"][0]["group"] == "other" and imp["rows"][0]["label"] == "Sà lan tự hành"
+                assert "group" not in imp["rows"][1] and "group" not in imp["rows"][2]
+                assert [s["mmsi"] for s in imp["saved"]] == ["574200020", "574200021"]
+
+                status, vessels = _http_json(f"{base}/api/vessels?all=1&view=ui")
+                assert status == 200
+                by_mmsi = {v["mmsi"]: v for v in vessels}
+                assert by_mmsi["574200020"]["vessel_group_manual"] == "other"
+                assert by_mmsi["574200020"]["vessel_label_manual"] == "Sà lan tự hành"
+                assert by_mmsi["574200020"]["vessel_group"] == "other"
+                assert by_mmsi["574200021"]["vessel_group_manual"] is None
+                assert by_mmsi["574200021"]["vessel_label_manual"] is None
+                assert "574200022" not in by_mmsi
+            finally:
+                srv.shutdown()
+                thread.join()
+    print("OK: import with optional manual group/label (valid, invalid, legacy rows, re-import, /api/import) verified")
 
 
 def check_vessel_type():
@@ -119,6 +257,32 @@ def check_vessel_type():
                 res = app.set_vessel_group(conn, "567635000", None)
             assert res["vessel_group"] == "other" and res["vessel_group_manual"] is None
             assert grouped("567635000") == ("General Cargo Ship", "other", None)
+            # Others kèm nhãn tự nhập: giữ nhãn gốc, đổi sang nhóm khác thì bỏ nhãn tự nhập.
+            def own_label(mmsi):
+                return next(x for x in app.latest_vessels(conn, True) if x["mmsi"] == mmsi)["vessel_label_manual"]
+
+            with conn:
+                res = app.set_vessel_group(conn, "567635000", "other", "  Tàu   hàng tổng hợp ")
+            assert res["vessel_label_manual"] == "Tàu hàng tổng hợp"
+            assert grouped("567635000") == ("General Cargo Ship", "other", "other")
+            assert own_label("567635000") == "Tàu hàng tổng hợp"
+            with conn:
+                assert app.set_vessel_group(conn, "567635000", "other", "   ")["vessel_label_manual"] is None
+                app.set_vessel_group(conn, "567635000", "other", "Nhãn riêng")
+                app.set_vessel_group(conn, "567635000", "bulk")
+            assert grouped("567635000") == ("General Cargo Ship", "bulk", "bulk")
+            assert own_label("567635000") is None
+            for bad_group, bad_label in (("bulk", "Nhãn riêng"), (None, "Nhãn riêng"), ("other", "A" * 61),
+                                         ("other", 5), ("other", "a\x00b")):
+                try:
+                    app.set_vessel_group(conn, "567635000", bad_group, bad_label)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError((bad_group, bad_label))
+            with conn:
+                app.set_vessel_group(conn, "567635000", None)
+            assert grouped("567635000") == ("General Cargo Ship", "other", None)
             for bad_mmsi, bad_group, exc in (("abc", "bulk", ValueError), ("567635000", "tanker", ValueError),
                                              ("567635000", "", ValueError), ("999999999", "bulk", LookupError)):
                 try:
@@ -142,8 +306,9 @@ def check_vessel_type():
         for _ in range(2):
             conn = app.connect()
             try:
-                row = conn.execute("SELECT name, vessel_type, vessel_group_manual FROM vessels").fetchone()
-                assert tuple(row) == ("CAI MEP 20", "Dry Cargo", None)
+                row = conn.execute(
+                    "SELECT name, vessel_type, vessel_group_manual, vessel_label_manual FROM vessels").fetchone()
+                assert tuple(row) == ("CAI MEP 20", "Dry Cargo", None, None)
             finally:
                 conn.close()
 
@@ -158,6 +323,14 @@ def check_vessel_type():
                 assert [(v["vessel_type"], v["vessel_group"], v["vessel_group_manual"]) for v in vessels] == [
                     ("Dry Cargo", "bulk", "bulk")]
                 status, _, _ = _http_raw(f"{base}/api/vessels/group", payload={"mmsi": "574401507", "group": "x"})
+                assert status == 400
+                status, body = _http_json(f"{base}/api/vessels/group",
+                                          {"mmsi": "574401507", "group": "other", "label": "Sà lan tự hành"})
+                assert status == 200 and body["vessel_label_manual"] == "Sà lan tự hành"
+                status, vessels = _http_json(f"{base}/api/vessels?all=1&view=ui")
+                assert vessels[0]["vessel_label_manual"] == "Sà lan tự hành" and vessels[0]["vessel_type"] == "Dry Cargo"
+                status, _, _ = _http_raw(f"{base}/api/vessels/group",
+                                         payload={"mmsi": "574401507", "group": "bulk", "label": "x y"})
                 assert status == 400
                 status, _, _ = _http_raw(f"{base}/api/vessels/group", payload={"mmsi": "999999999", "group": "bulk"})
                 assert status == 404
@@ -412,7 +585,7 @@ def check_batch_v2414():
         "mmsi", "name", "shipid", "lat", "lon", "tracking",
         "ais_position_epoch_ms", "position_read_at", "last_fetch_failed",
         "latest_attempt_status", "latest_attempt_error", "latest_attempt_at",
-        "vessel_type", "vessel_group", "vessel_group_manual",
+        "vessel_type", "vessel_group", "vessel_group_manual", "vessel_label_manual",
     }
     with TemporaryDirectory(prefix="trade-tracking-v2414-") as tmp:
         app.DB_PATH = Path(tmp) / "test.db"

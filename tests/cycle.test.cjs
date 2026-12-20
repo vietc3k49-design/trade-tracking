@@ -90,8 +90,8 @@ function fixture(o={}) {
  st.ctx=ctx;
  return st;
 }
-test("100 vessels, missing ship ID, 5 parallel tabs, ordered schema and timestamp",async()=>{
- const s=fixture(),vs=await s.run(0);assert.equal(vs.length,100);assert.equal(s.peak,5);assert.equal(s.created,99);assert.equal(s.closed,99);
+test("100 vessels, missing ship ID, 3 parallel tabs, ordered schema and timestamp",async()=>{
+ const s=fixture(),vs=await s.run(0);assert.equal(vs.length,100);assert.equal(s.peak,3);assert.equal(s.created,99);assert.equal(s.closed,99);
  assert.equal(vs.filter(v=>v.status==="ok").length,99);
  for(const v of vs){
    if(!v.shipid){assert.equal(v.ais_received_at,null);assert.equal(v.lat,null);continue;}
@@ -110,17 +110,17 @@ test("100 vessels, missing ship ID, 5 parallel tabs, ordered schema and timestam
  assert.ok(s.progress.every((update,index)=>update.ok+update.errors===update.done &&
    (index===0 || update.done>s.progress[index-1].done)));
 });
-test("each batch waits for all five vessels before opening the next batch", {timeout:3000}, async()=>{
+test("each batch waits for all three vessels before opening the next batch", {timeout:3000}, async()=>{
  let releaseFirst;
  const firstLoad=new Promise(resolve=>{releaseFirst=resolve;});
  let peersFinished;
  const firstPeersClosed=new Promise(resolve=>{peersFinished=resolve;});
- const s=fixture({firstLoad,onClose:count=>{if(count===4) peersFinished();}});
+ const s=fixture({firstLoad,onClose:count=>{if(count===2) peersFinished();}});
  const run=s.run(11);
  try {
    await firstPeersClosed;
    await tick(20);
-   assert.equal(s.created,5,"the unfinished vessel still owns the first batch");
+   assert.equal(s.created,3,"the unfinished vessel still owns the first batch");
    assert.equal(s.active.size,1);
  } finally {
    releaseFirst();
@@ -129,7 +129,7 @@ test("each batch waits for all five vessels before opening the next batch", {tim
  assert.equal(vessels.length,11);
  assert.equal(s.created,11);
  assert.equal(s.closed,11);
- assert.deepEqual(s.openedAfterClosed,[0,0,0,0,0,5,5,5,5,5,10]);
+ assert.deepEqual(s.openedAfterClosed,[0,0,0,3,3,3,6,6,6,9,9]);
 });
 for(const mode of ['reject','hang']){
  test(`a popup progress write can ${mode} without interrupting collection or tab cleanup`, {timeout:3000}, async()=>{
@@ -215,12 +215,12 @@ test("block stops queue and closes all tabs, no sparse records",async()=>{
  const s=fixture({sample:()=>({error:'blocked'})});const vs=await s.run(25);assert(s.created>=1&&s.created<=5);assert.equal(s.closed,s.created);assert(s.storage.state.blocked);assert(s.storage.source_blocked);assert.equal(vs.length,25);assert(vs.every(v=>v.status==='error'&&v.lat===null&&v.ais_received_at===null));
 });
 test("stop during load",async()=>{
- const s=fixture({loading:true});let p=s.run(17);await tick(3);s.stop();const vs=await p;assert.equal(s.closed,5);assert.equal(vs.length,17);assert(vs.every(v=>v.error==='da dung boi nguoi dung'));assert(s.storage.state.cancelled);
+ const s=fixture({loading:true});let p=s.run(17);await tick(3);s.stop();const vs=await p;assert.equal(s.closed,3);assert.equal(vs.length,17);assert(vs.every(v=>v.error==='da dung boi nguoi dung'));assert(s.storage.state.cancelled);
  const stopProgress=s.progress.at(-1);
- assert.equal(stopProgress.done,5);
+ assert.equal(stopProgress.done,3);
  assert.equal(stopProgress.total,17);
  assert.equal(stopProgress.ok,0);
- assert.equal(stopProgress.errors,5);
+ assert.equal(stopProgress.errors,3);
  assert.equal(stopProgress.reason,'cancelled');
  assert.match(stopProgress.last_error,/da dung boi nguoi dung/);
 });
@@ -448,12 +448,12 @@ test('poll_now during scheduled run executes priority lookup concurrently withou
  const s=fixture({
    onCreate:(id,url)=>{
      if(/\/shipid:999000\d+$/.test(url)) priorityTabIds.push(id);
-     else if(scheduledTabIds.length<5) scheduledTabIds.push(id);
+     else if(scheduledTabIds.length<3) scheduledTabIds.push(id);
    },
    onGet:async id=>{
-     if(s.active.size===5 && scheduledTabIds.length===5) allFiveOpen();
-     if(scheduledTabIds.slice(0,4).includes(id)) await heldGate;
-     else if(id===scheduledTabIds[4]) await fifthGate;
+     if(s.active.size===3 && scheduledTabIds.length===3) allFiveOpen();
+     if(scheduledTabIds.slice(0,2).includes(id)) await heldGate;
+     else if(id===scheduledTabIds[2]) await fifthGate;
      else if(priorityTabIds.includes(id)){
        activeWhenPriorityOpened=s.active.size;
        priorityTabSeen();
@@ -469,7 +469,7 @@ test('poll_now during scheduled run executes priority lookup concurrently withou
      return [];
    },
    onFinish:()=>{
-     scheduledAliveAtLookupFinish=!scheduledDone && scheduledTabIds.slice(0,4).every(id=>s.active.has(id));
+     scheduledAliveAtLookupFinish=!scheduledDone && scheduledTabIds.slice(0,2).every(id=>s.active.has(id));
      closedBeforeLookupFinish=closedIds.slice();
      lookupFinished();
    },
@@ -487,11 +487,11 @@ test('poll_now during scheduled run executes priority lookup concurrently withou
    assert.equal(scheduledDone,false);
    releaseFifth();
    await prioritySeen;
-   assert.ok(activeWhenPriorityOpened<=5,`expected <= 5 open tabs, got ${activeWhenPriorityOpened}`);
+   assert.ok(activeWhenPriorityOpened<=3,`expected <= 3 open tabs, got ${activeWhenPriorityOpened}`);
    await finished;
    assert.equal(scheduledDone,false,'lookup must finish before scheduled run ends');
    assert.equal(scheduledAliveAtLookupFinish,true,'closeLaneTabs("priority") must leave scheduled tabs untouched');
-   assert.deepEqual(scheduledTabIds.slice(0,4).filter(id=>closedBeforeLookupFinish.includes(id)),[]);
+   assert.deepEqual(scheduledTabIds.slice(0,2).filter(id=>closedBeforeLookupFinish.includes(id)),[]);
    assert.ok(priorityTabIds.length===2 && priorityTabIds.every(id=>closedBeforeLookupFinish.includes(id)));
  } finally {
    releaseFifth();
@@ -502,8 +502,8 @@ test('poll_now during scheduled run executes priority lookup concurrently withou
  assert.equal(s.active.size,0);
  assert.equal(s.created,8);
  assert.equal(s.closed,8);
- assert.ok(s.peak<=5,`peak open tabs exceeded MAX_PARALLEL: ${s.peak}`);
- assert.equal(s.peak,5);
+ assert.ok(s.peak<=3,`peak open tabs exceeded MAX_PARALLEL: ${s.peak}`);
+ assert.equal(s.peak,3);
  assert.equal(s.payload.vessels.length,6);
  assert.ok(s.payload.vessels.every(v=>v.status==='ok'));
  assert.equal(s.finished.length,1);

@@ -19,7 +19,7 @@ const SOURCE_MISSING_ERRORS = new Set([
   "sai shipid tren ban do",
   "sai MMSI tren ban do",
 ]);
-const MAX_PARALLEL = 5;
+const MAX_PARALLEL = 3;
 const LOAD_TIMEOUT_MS = 30000;
 const SCRIPT_TIMEOUT_MS = 10000;
 const POPUP_STORAGE_TIMEOUT_MS = 1500;
@@ -395,7 +395,7 @@ async function openMapTab(url, lane) {
     const gotSlot = await waitForTabSlot(15000);
     if (!gotSlot) throw new Error(stopReason() || "cho slot tab");
   }
-  if (openTabs.size + tabsCreating >= MAX_PARALLEL) throw new Error("Da du 5 tab thu thap");
+  if (openTabs.size + tabsCreating >= MAX_PARALLEL) throw new Error(`Da du ${MAX_PARALLEL} tab thu thap`);
   tabsCreating++;
   laneCreating[resolvedLane]++;
   let released = false;

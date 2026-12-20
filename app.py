@@ -10,7 +10,7 @@ Cach dung:
     python app.py ingest <file.json> # nap mot file cu the
     python app.py init               # tao database + nap danh sach tau
 
-Server xep lich moi 15 phut; tien ich Chrome nhan viec va gui JSON ve server.
+Server xep lich moi 60 phut; tien ich Chrome nhan viec va gui JSON ve server.
 Tep Chrome luu du phong duoc chuyen tu Downloads vao data/inbox/ de nap vao SQLite.
 Chong trung theo run_id va chi giu vi tri hop le moi nhat cho tung MMSI.
 Bao mat: server mac dinh chi nghe 127.0.0.1. POST /api/ingest: neu dat bien
@@ -47,7 +47,7 @@ VESSELS_FILE = BASE / "data" / "vessels.json"
 VESSELS_TXT = BASE / "data" / "danh-sach-tau.txt"
 IMPORT_BATCH_LIMIT = 1000
 PROGRESS_MAX_TOTAL = 10000
-CRAWL_INTERVAL_SECONDS = 15 * 60
+CRAWL_INTERVAL_SECONDS = 60 * 60
 CHROME_RUN_SOURCE = "MarineTraffic Chrome extension (profile chinh)"
 CHROME_RUN_SOURCES = {CHROME_RUN_SOURCE, "MarineTraffic Chrome extension (priority)"}
 CHROME_DOWNLOAD_NAME = re.compile(r"(run-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}-[0-9]{1,3})(?: \([1-9][0-9]*\))?\.json")
@@ -55,7 +55,7 @@ UI_VESSEL_FIELDS = (
     "mmsi", "name", "shipid", "lat", "lon", "tracking",
     "ais_position_epoch_ms", "position_read_at", "last_fetch_failed",
     "latest_attempt_status", "latest_attempt_error", "latest_attempt_at",
-    "vessel_type", "vessel_group", "vessel_group_manual",
+    "vessel_type", "vessel_group", "vessel_group_manual", "vessel_label_manual",
 )
 
 WAKE_CONDITION = threading.Condition()
@@ -94,7 +94,8 @@ CREATE TABLE IF NOT EXISTS vessels (
     shipid TEXT, note TEXT,
     tracking INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT,
-    vessel_group_manual TEXT
+    vessel_group_manual TEXT,
+    vessel_label_manual TEXT
 );
 CREATE TABLE IF NOT EXISTS deleted_vessels (
     mmsi TEXT PRIMARY KEY,
@@ -147,11 +148,13 @@ def connect() -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
     # DB tạo trước 20/12/2026 chưa có cột nhóm chỉnh tay.
-    if "vessel_group_manual" not in {row[1] for row in conn.execute("PRAGMA table_info(vessels)")}:
-        try:
-            conn.execute("ALTER TABLE vessels ADD COLUMN vessel_group_manual TEXT")
-        except sqlite3.OperationalError:
-            pass  # Kết nối khác vừa thêm cột này.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(vessels)")}
+    for column in ("vessel_group_manual", "vessel_label_manual"):
+        if column not in columns:
+            try:
+                conn.execute(f"ALTER TABLE vessels ADD COLUMN {column} TEXT")
+            except sqlite3.OperationalError:
+                pass  # Kết nối khác vừa thêm cột này.
     return conn
 
 
@@ -272,18 +275,42 @@ def vessel_group(label) -> str:
 VESSEL_GROUPS = ("container", "bulk", "barge", "other")
 
 
-def set_vessel_group(conn: sqlite3.Connection, mmsi, group) -> dict:
-    """Người dùng tự chọn nhóm cho một tàu; None trả về chế độ tự gom theo nhãn."""
+MANUAL_LABEL_MAX = 60
+
+
+def clean_manual_label(value):
+    """Nhãn do người dùng tự nhập cho nhóm Others; rỗng thì coi như không nhập."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Nhãn tự nhập không hợp lệ.")
+    text = " ".join(value.split())
+    if not text:
+        return None
+    if len(text) > MANUAL_LABEL_MAX or not text.isprintable():
+        raise ValueError(f"Nhãn tự nhập tối đa {MANUAL_LABEL_MAX} ký tự.")
+    return text
+
+
+def set_vessel_group(conn: sqlite3.Connection, mmsi, group, label=None) -> dict:
+    """Người dùng tự chọn nhóm cho một tàu; None trả về chế độ tự gom theo nhãn.
+
+    Chỉ nhóm Others được kèm nhãn tự nhập; nhãn gốc MarineTraffic không bị đổi.
+    """
     if not isinstance(mmsi, str) or not re.fullmatch(r"[0-9]{9}", mmsi):
         raise ValueError("MMSI khong hop le.")
     if group is not None and group not in VESSEL_GROUPS:
         raise ValueError("Nhóm tàu không hợp lệ.")
+    label = clean_manual_label(label)
+    if label and group != "other":
+        raise ValueError("Chỉ nhóm Others được nhập nhãn riêng.")
     row = conn.execute("SELECT vessel_type FROM vessels WHERE mmsi = ?", (mmsi,)).fetchone()
     if not row:
         raise LookupError("Không tìm thấy tàu")
-    conn.execute("UPDATE vessels SET vessel_group_manual = ?, updated_at = ? WHERE mmsi = ?",
-                 (group, now_iso(), mmsi))
-    return {"ok": True, "mmsi": mmsi, "vessel_group_manual": group,
+    conn.execute(
+        "UPDATE vessels SET vessel_group_manual = ?, vessel_label_manual = ?, updated_at = ? WHERE mmsi = ?",
+        (group, label, now_iso(), mmsi))
+    return {"ok": True, "mmsi": mmsi, "vessel_group_manual": group, "vessel_label_manual": label,
             "vessel_group": group or vessel_group(row["vessel_type"])}
 
 
@@ -710,6 +737,7 @@ def latest_vessels(conn: sqlite3.Connection, include_untracked=False) -> list[di
         manual = d.get("vessel_group_manual")
         d["vessel_group_manual"] = manual if manual in VESSEL_GROUPS else None
         d["vessel_group"] = d["vessel_group_manual"] or vessel_group(d.get("vessel_type"))
+        d["vessel_label_manual"] = d.get("vessel_label_manual") if d["vessel_group_manual"] == "other" else None
         out.append(d)
     return out
 
@@ -770,7 +798,20 @@ def preview_import(conn, payload):
         existing = conn.execute("SELECT name, shipid FROM vessels WHERE mmsi=?", (mmsi,)).fetchone()
         status, error = "ready", None
         key = mmsi or name.casefold()
-        if (row.get("invalid") or (mmsi and not re.fullmatch(r"[0-9]{9}", mmsi))
+        # Nhóm/nhãn chỉnh tay là tùy chọn; dòng không gửi thì giữ nguyên hành vi cũ.
+        group = row.get("group") or None
+        label, group_error = None, None
+        try:
+            label = clean_manual_label(row.get("label"))
+        except ValueError as exc:
+            group_error = str(exc)
+        if group is not None and not (isinstance(group, str) and group in VESSEL_GROUPS):
+            group, group_error = None, "Nhóm tàu không hợp lệ."
+        elif label and group != "other":
+            group_error = "Chỉ nhóm Others được nhập nhãn riêng."
+        if group_error:
+            status, error = "invalid", group_error
+        elif (row.get("invalid") or (mmsi and not re.fullmatch(r"[0-9]{9}", mmsi))
                 or len(name) > 120 or (not name and not mmsi)
                 or (row.get("shipid") and not sid)):
             status, error = "invalid", "Kiểm tra tên, MMSI 9 chữ số và shipid."
@@ -785,8 +826,11 @@ def preview_import(conn, payload):
                 sid = sid or existing["shipid"]
             if not mmsi or not sid:
                 status, error = "lookup", "Cần chọn kết quả tra cứu MarineTraffic."
-        result.append({"line": row.get("line", i), "mmsi": mmsi, "name": name,
-                       "shipid": sid, "status": status, "error": error})
+        entry = {"line": row.get("line", i), "mmsi": mmsi, "name": name,
+                 "shipid": sid, "status": status, "error": error}
+        if group and not group_error:
+            entry.update(group=group, label=label)
+        result.append(entry)
     return result
 
 
@@ -853,6 +897,8 @@ def add_import(conn, payload):
         conn.execute("DELETE FROM deleted_vessels WHERE mmsi = ?", (row["mmsi"],))
         upsert_vessel(conn, {**row, "tracking": True})
         conn.execute("UPDATE vessels SET tracking = 1 WHERE mmsi = ?", (row["mmsi"],))
+        if row.get("group"):
+            set_vessel_group(conn, row["mmsi"], row["group"], row.get("label"))
         saved.append({"mmsi": row["mmsi"], "tracking": True})
         candidate = preview_candidates.get((row["mmsi"], str(row["shipid"])))
         if candidate is not None:
@@ -887,11 +933,13 @@ def add_import(conn, payload):
     return {"rows": rows, "saved": saved, "jobs": job_ids, "seeded": len(seeded_mmsis)}
 
 
-def restart_crawl_schedule(conn):
+def restart_crawl_schedule(conn, queue_first=True):
+    """Dọn lượt định kỳ dở dang khi khởi động; queue_first=False thì không xếp lượt mới."""
     with conn:
         conn.execute("UPDATE jobs SET status='error', error=? WHERE kind='scheduled' AND status IN ('queued','running')",
                      ("Server đã khởi động lại trước khi lượt hoàn tất.",))
-        queue_job(conn, "scheduled", "all")
+        if queue_first:
+            queue_job(conn, "scheduled", "all")
     notify_jobs_changed()
 
 
@@ -1267,7 +1315,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/vessels/delete":
             return delete_vessel(conn, payload.get("mmsi"))
         if path == "/api/vessels/group":
-            return set_vessel_group(conn, payload.get("mmsi"), payload.get("group"))
+            return set_vessel_group(conn, payload.get("mmsi"), payload.get("group"), payload.get("label"))
         if path == "/api/jobs/position":
             mmsis = payload.get("mmsis")
             if not isinstance(mmsis, list) or not 1 <= len(mmsis) <= IMPORT_BATCH_LIMIT:
@@ -1342,6 +1390,8 @@ def main() -> int:
     p_serve = sub.add_parser("serve", help="Chay server local")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8765)
+    p_serve.add_argument("--no-crawl-schedule", action="store_true",
+                         help="Khong tu xep luot thu khi khoi dong va khong lap lai moi 60 phut")
     p_serve.add_argument("--watch-minutes", type=int, default=60,
                          help="Tu chuyen tep Downloads va nap inbox moi N phut (0 = chi luc khoi dong)")
     p_serve.add_argument("--downloads-dir", type=Path, default=Path.home() / "Downloads",
@@ -1382,6 +1432,7 @@ def main() -> int:
     host = getattr(args, "host", "127.0.0.1")
     port = getattr(args, "port", 8765)
     watch_minutes = getattr(args, "watch_minutes", 60)
+    crawl_schedule = not getattr(args, "no_crawl_schedule", False)
     downloads_dir = getattr(args, "downloads_dir", Path.home() / "Downloads")
     stop = threading.Event()
 
@@ -1408,16 +1459,20 @@ def main() -> int:
             if enabled > 0:
                 print(f"{now_iso()} Da bat theo doi cho {enabled} tau.", flush=True)
             started_at = time.monotonic()
-            restart_crawl_schedule(c)
-        schedule = threading.Thread(target=run_crawl_schedule, args=(stop, started_at), daemon=True)
-        workers = [schedule]
+            restart_crawl_schedule(c, queue_first=crawl_schedule)
+        workers = []
+        if crawl_schedule:
+            workers.append(threading.Thread(target=run_crawl_schedule, args=(stop, started_at), daemon=True))
         if watch_minutes > 0:
             workers.append(threading.Thread(target=watch, daemon=True))
             print(f"Kiem tra Downloads va inbox moi {watch_minutes} phut.")
         for worker in workers:
             worker.start()
         print(f"Server local: http://{host}:{server.server_port} (Ctrl+C để dừng)")
-        print("Da xep luot dau khi khoi dong. Cac luot tiep theo moi 15 phut.")
+        if crawl_schedule:
+            print("Da xep luot dau khi khoi dong. Cac luot tiep theo moi 60 phut.")
+        else:
+            print("Lich thu tu dong DANG TAT (--no-crawl-schedule). Chi thu khi co yeu cau rieng.")
         try:
             server.serve_forever()
         except KeyboardInterrupt:

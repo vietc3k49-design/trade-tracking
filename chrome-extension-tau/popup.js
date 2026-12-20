@@ -49,7 +49,7 @@ function render(s) {
     (reasonText ? `\nTrạng thái: ${reasonText}` : "") +
     (s.last_error ? `\nLỗi cuối: ${s.last_error}` : "") +
     (s.delivered ? `\nKết quả gửi: ${s.delivered === "server" ? "server local" : "file Downloads"}` : "") +
-    `\nChế độ: ${s.muse_trigger_mode ? "Muse kích hoạt qua GitHub" : "nhận lịch 15 phút từ AIS Hub"}` +
+    `\nChế độ: ${s.muse_trigger_mode ? "Muse kích hoạt qua GitHub" : "nhận lịch mỗi giờ từ AIS Hub"}` +
     (s.last_trigger_run_id ? `\nTrigger cuối: ${s.last_trigger_run_id}` +
       (s.last_trigger_at ? ` (${s.last_trigger_at})` : "") : "") +
     (!s.running && s.samples?.length ? "\n\n" + s.samples.join("\n") : "") +

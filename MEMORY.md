@@ -2,6 +2,116 @@
 
 Cập nhật ngày 20/12/2026 theo giờ Việt Nam. Thư mục làm việc là `C:\trade-tracking`.
 
+## Ghép máy bay với tàu trên cổng 8770 (CHƯA viết mã) — BẢN CHỐT lúc ~18:00 giờ VN ngày 20/12/2026
+
+**Đọc khối này trước; nó thay mọi con số và đề xuất cũ trong phần nhật ký bên dưới.**
+
+- **Mục tiêu:** một bản đồ cổng 8770 hiện cả tàu và máy bay. Tàu 1 giờ một lượt qua tiện ích Chrome (đã đổi
+  `CRAWL_INTERVAL_SECONDS = 60 * 60`). Máy bay **30 giây một lượt, cố định**. Phải **miễn phí hoàn toàn**, không khóa trả phí.
+- **Phạm vi máy bay:** danh sách cố định ~20 máy bay theo id riêng của người dùng, **không theo vùng**. Lưu và tra bằng
+  **mã ICAO hex** (cố định cho từng chiếc); nếu người dùng đưa số đăng ký thì đổi sang hex một lần lúc nhập.
+- **Gọi kiểu toàn cầu (yêu cầu người dùng):** tra theo hex trên toàn mạng, không dùng truy vấn theo điểm/bán kính, để theo
+  được máy bay ở bất kỳ đâu trên thế giới. Endpoint đã đo, nhận nhiều hex một lượt:
+  `https://opendata.adsb.fi/api/v2/hex/a,b,c` · `https://api.adsb.lol/v2/hex/a,b,c` ·
+  `https://opensky-network.org/api/states/all?icao24=a&icao24=b`.
+- **Truy vết (yêu cầu người dùng):** mỗi máy bay luôn có một trong hai trạng thái trên bản đồ — **đang bay** (vị trí mới
+  từ lượt gọi gần nhất) hoặc **lần cuối cùng thấy** (vị trí, giờ, trên không hay mặt đất, đã mất tín hiệu bao lâu).
+  API các nguồn chỉ trả máy bay đang phát tín hiệu, không trả vị trí cuối, nên **server phải tự lưu vị trí cuối và vệt
+  bay** từ các lượt gọi 30 giây. "API trả trống" = "đang không phát", không phải "nguồn không phủ".
+- **Nguồn 3 tầng:** tầng 1 **adsb.fi** (giới hạn 1 lượt/giây, không hạn mức ngày; 30 giây = 2.880 lượt/ngày). Tầng 2
+  **adsb.lol** (500 lượt/ngày mỗi IP, đặt lại 07:00 giờ VN, không có hạn mức tuần/tháng) và **OpenSky** ẩn danh (400
+  lượt/ngày): chỉ gọi cho máy bay mất dấu **khi đang bay**; lần cuối thấy là trên mặt đất thì coi như đã đỗ, không gọi.
+  Đọc số lượt còn lại từ tiêu đề phản hồi, hết hoặc 429 thì chuyển nguồn và giãn chu kỳ. Tầng 3 **Flightradar24 qua tiện
+  ích Chrome** (tuyến bay, hãng, nhóm Cargo, trạng thái đỗ) mới là đề xuất, người dùng chưa xác nhận; làm sau phần vị trí.
+- **Bắt buộc:** giao diện ghi nguồn adsb.fi kèm liên kết về trang họ. Người dùng chọn adsb.fi sau khi được báo điều khoản
+  của họ chỉ cho dùng cá nhân, phi thương mại; chưa trả lời dự án là việc công ty hay cá nhân. Không dùng dữ liệu vệt bay
+  nội bộ của `globe.adsb.fi` (ngoài API công khai); chỉ dùng trang đó để tra tay.
+- **Server/giao diện dự kiến:** bảng máy bay riêng trong cùng SQLite, API riêng, không đổi hợp đồng JSON/trigger của tàu;
+  lớp máy bay riêng trên bản đồ, làm mới nhanh hơn 10 giây của lớp tàu, nội suy dấu theo tốc độ và hướng giữa hai lượt;
+  mỗi máy bay ghi rõ nguồn và tuổi vị trí.
+- **Đang chặn việc viết mã:** (1) chưa có danh sách 20 máy bay và loại id; (2) tab khác của người dùng đang có thay đổi
+  chưa commit trên 12 tệp gồm `app.py`, `dashboard.js`, `ui.html`, tiện ích — chờ người dùng xác nhận đã xong.
+
+### Nhật ký khảo sát và đo (theo thứ tự thời gian; có chỗ đã bị bản chốt ở trên thay thế)
+
+- Quyết định ban đầu của người dùng: nguồn máy bay là **Flightradar24**; hiển thị chung với tàu trên cổng chính 8770;
+  máy bay cập nhật nhanh hơn, tàu giữ **1 giờ một lượt**. Người dùng đã tự chỉnh `app.py:50` thành
+  `CRAWL_INTERVAL_SECONDS = 60 * 60` (đã xác nhận trong mã). FR24 không thuộc Kpler và Kpler không có web theo dõi máy bay.
+- Đã báo người dùng: điều khoản FR24 cấm thu thập tự động, đường chính thức là API trả phí. Người dùng vẫn chọn FR24.
+- Khảo sát thật trên trình duyệt trong ứng dụng (`flightradar24.com/20.92,106.06/10`, không đăng nhập, chọn
+  `Disagree and close` ở hộp cookie): bản đồ hiện máy bay công khai, nhưng vẽ bằng **WebGL canvas trên Google Maps**
+  (3 canvas, 0 phần tử DOM cho máy bay). Không có dấu DOM/Leaflet để đọc như MarineTraffic. Chưa xác định cách đọc
+  tọa độ công khai (bấm từng máy bay để đọc bảng, hay cách khác); chưa đo.
+- Đang bàn realtime (đề xuất cập nhật 5–10 giây/lần + nội suy trên giao diện), 4 cách đọc:
+  A. Bắt dữ liệu trang tự tải: nhanh nhưng là API ẩn, trái điều khoản FR24 và nguyên tắc dự án; chưa đo thật.
+  B. Bấm từng máy bay đọc bảng công khai: giữ nguyên tắc nhưng quá chậm để realtime.
+  C. API chính thức FR24: trả phí theo lượt gọi.
+  D. ADS-B mở (adsb.lol, OpenSky): miễn phí, nhanh, không phải FR24, chưa đo độ phủ Việt Nam.
+  Giữ cả "FR24 + miễn phí + realtime" thì chỉ còn cách A. Lưu ý tab FR24 phải ở cửa sổ riêng luôn hiển thị vì Chrome bóp tab nền.
+- **Smoke test thật lúc ~13:42 ngày 20/12/2026 (thay các dòng "chưa đo" ở trên), không sửa mã:**
+  - D. `GET https://api.adsb.lol/v2/point/20.92/106.06/100` → HTTP 200 trong 1,0 giây, 10 máy bay trong bán kính
+    100 hải lý, có `hex, flight, r, t, lat, lon, alt_baro, gs, track, seen_pos` (vị trí mới 0,6–7 giây).
+    OpenSky `states/all` theo khung → 200, 9 máy bay, có bản ghi vị trí cũ ~80 giây. `api.airplanes.live` → 403.
+  - B. Bấm một máy bay trên FR24 (không đăng nhập): URL thành `/CMA731/430f2c2c`, `body.innerText` có công khai
+    `LATITUDE`, `LONGITUDE`, `BAROMETRIC ALT.`, `GROUND SPEED`, `TRACK`, `ICAO 24-BIT ADDRESS`, `REGISTRATION`, loại máy
+    bay, hãng, `AIRCRAFT CATEGORY` (Cargo), tuyến HAN→CDG. Đọc 6 lần cách 4 giây: tọa độ đổi 5/6 lần, tức bảng **tự cập
+    nhật ~4–8 giây** khi tab đang hiển thị. Vậy B không chậm nếu giữ tab theo từng máy bay, nhưng chỉ theo được số máy
+    bay bằng số tab (trần 5) và không liệt kê được máy bay trong vùng (canvas).
+  - Đối chiếu chéo cùng máy bay `39B225` (CMA731, F-HMRF): adsb.lol 13:42:59 `20.9887,105.9719`, 13:43:12
+    `20.9783,105.9690`; FR24 13:43:30 `20.9569,105.9532`. Cùng một quỹ đạo.
+  - A. Luồng vị trí của FR24 không hiện trong danh sách fetch/XHR của trang (chỉ thấy `mobile/gettime`,
+    `gto.../firstparty`); chưa xác định kênh. Không đào tiếp.
+  - Chưa đo: tab FR24 chạy nền/thu nhỏ, chạy liên tục nhiều giờ, mở thẳng một chuyến bằng URL, giới hạn tần suất của
+    adsb.lol, cách C (cần khóa API).
+- **Giới hạn adsb.lol (đo ~14:10 ngày 20/12/2026):** tiêu đề phản hồi `x-ratelimit-limit: 500;w=86400`, tức **500 lượt/ngày
+  mỗi IP khi không có khóa** (≈ 1 lượt mỗi 173 giây). Tài liệu `adsb.lol/docs/open-data/api/` (cập nhật 04/12/2026): khóa
+  miễn phí `adhoc` 1.000/ngày, khóa `feeder` (miễn phí nếu góp dữ liệu từ đầu thu ADS-B) 7.200/ngày; không có hạn mức
+  tuần/tháng; quá hạn trả 429 kèm `Retry-After`; giấy phép ODbL 1.0. Vậy chu kỳ 30 giây (2.880 lượt/ngày) KHÔNG chạy
+  được nếu không có khóa feeder. Người dùng yêu cầu miễn phí hoàn toàn.
+- **Người dùng muốn nhiều nguồn và chu kỳ máy bay 2 phút (720 lượt/ngày).** Đo ~17:30 ngày 20/12/2026, cùng vùng 100 hải lý:
+  `opendata.adsb.fi/api/v3/lat/20.92/lon/106.06/dist/100` → 200 trong 0,5 giây, **18 máy bay**, giới hạn 1 lượt/giây, nhưng
+  README ghi "personal, non-commercial use only" và phải ghi nguồn adsb.fi kèm liên kết. OpenSky ẩn danh → 200, 6 máy bay,
+  400 lượt/ngày (`X-Rate-Limit-Remaining: 398`), ít trường hơn. `api.airplanes.live` và `api.adsb.one` → 403 từ máy này;
+  `api.theairtraffic.com` không kết nối được. Không dùng adsb.fi thì adsb.lol 500 + OpenSky 400 = 900 lượt/ngày, đủ cho
+  2 phút nếu gọi xen kẽ; gộp theo mã ICAO hex, giữ vị trí mới nhất. Chưa hỏi xong: dự án có tính là thương mại không.
+- **Người dùng chốt theo dõi theo danh sách ~20 máy bay có id riêng, không theo vùng.** Đo ~17:45 ngày 20/12/2026: cả ba
+  nguồn nhận **nhiều mã ICAO hex trong một lượt gọi** (`api.adsb.lol/v2/hex/a,b,c`, `opendata.adsb.fi/api/v2/hex/a,b,c`,
+  OpenSky `states/all?icao24=a&icao24=b`), nên 20 máy bay vẫn chỉ tốn 1 lượt mỗi nguồn mỗi chu kỳ (2 phút = 720 lượt/ngày).
+  Độ phủ bù nhau: hỏi 4 mã, CMA731 (`39b225`, lúc đó trên Ấn Độ `27.89,79.11`) chỉ adsb.fi và OpenSky thấy, adsb.lol
+  không thấy; UAE389 (`8966fd`) adsb.lol và adsb.fi thấy, OpenSky không. Máy bay đã hạ cánh/tắt phát thì không nguồn nào
+  trả. Chưa biết "id" của người dùng là mã ICAO hex, số đăng ký hay số hiệu chuyến bay.
+- **QUYẾT ĐỊNH của người dùng (~18:00 ngày 20/12/2026): dùng adsb.fi làm nguồn vị trí chính**, chu kỳ 2 phút, theo danh
+  sách ~20 máy bay; adsb.lol và OpenSky làm dự phòng khi adsb.fi lỗi; server tự gọi, không cần tiện ích Chrome cho phần
+  vị trí. Người dùng quyết định sau khi đã được báo hai lần rằng điều khoản adsb.fi chỉ cho dùng cá nhân, phi thương
+  mại; người dùng chưa trả lời dự án là việc công ty hay cá nhân. Bắt buộc khi làm: giao diện phải ghi nguồn adsb.fi kèm
+  liên kết về trang họ. adsb.lol: tài liệu ghi "there is no weekly or monthly quota", cửa sổ ngày đặt lại 07:00 giờ VN.
+- **Đối chiếu adsb.fi với FR24 (đo 10:29–10:31 UTC, tức 17:29–17:31 giờ VN, ngày 20/12/2026):**
+  - Máy bay đang bay AFL655 (`152036`, RA-73782, A333): số hiệu, số đăng ký, loại, độ cao 37.000 ft, tốc độ 511–512 kts,
+    hướng 49° **khớp hoàn toàn**. Vị trí xen kẽ nằm trên một đường: FR24 10:30:18 `21.50784,106.15030` → adsb.fi 10:30:26
+    `21.527338,106.174520` → adsb.fi 10:30:32 `21.537393,106.186981` → FR24 10:30:39 `21.54749,106.19949`. adsb.fi đi trước
+    FR24 khoảng 5 giây (ước tính từ tốc độ).
+  - Máy bay người dùng gửi ảnh, VJC152 (VN-A643, A321, vừa hạ cánh Nội Bài, 0 kts; FR24 ghi "Tracked via satellite by
+    Aireon"): `adsb.fi/api/v2/callsign/VJC152` và `/registration/VN-A643` trả **0 bản ghi** lúc 10:29 UTC; adsb.lol theo số
+    đăng ký và số hiệu cũng 0. Cùng lúc adsb.fi vẫn thấy 3 máy bay khác quanh Nội Bài (1 chiếc trên mặt đất, vị trí cũ 22
+    giây). Vậy nguồn miễn phí có lỗ hổng với máy bay trên mặt đất / máy bay FR24 thấy nhờ vệ tinh. Chưa rõ nguyên nhân
+    chính xác cho riêng chiếc này.
+- **ĐÍNH CHÍNH ca VJC152 (10:44 UTC ngày 20/12/2026, theo gợi ý người dùng kiểm trên bản đồ toàn cầu):** tìm `VN-A643` trên
+  `globe.adsb.fi` ra hex **`888140`**, VJC152, A321, `on ground`, `21.219,105.809`, 14 kt, nguồn ADS-B, **Last Seen 36 phút**
+  (≈10:08 UTC), có vẽ cả vệt bay tiếp cận Nội Bài. Tức adsb.fi **đã theo được** chuyến này tới lúc hạ cánh và lăn, rồi mất
+  tín hiệu khi vào bến. API `opendata.adsb.fi/api/v2/hex/888140` cùng lúc vẫn trả 0 bản ghi: **API chỉ trả máy bay đang có
+  tín hiệu, không trả vị trí cuối cùng**; bản đồ globe thì giữ. Hệ quả thiết kế: server phải tự lưu vị trí cuối và vệt bay
+  từ các lượt gọi 2 phút; "API trả trống" nghĩa là "đang không phát", không phải "nguồn không phủ". Tra theo số đăng ký
+  trên API cũng chỉ ra khi máy bay đang phát, nên cần đổi sẵn danh sách sang hex.
+- **Đo chu kỳ nhanh trên adsb.fi (10:46 UTC ngày 20/12/2026, mỗi mức 8 lượt, theo máy bay LAO312):** cách 2 giây → 8/8
+  HTTP 200, vị trí đổi 6/7 lượt; cách 1 giây → 8/8 HTTP 200 nhưng vị trí chỉ đổi 3/7 lượt, các lượt liền nhau trả **y hệt
+  nhau theo từng cặp** (cùng `seen_pos`), tức phía họ làm mới dữ liệu khoảng 2 giây một lần. Mỗi lượt mất 240–430 ms.
+  Kết luận: 1 giây không cho dữ liệu mới hơn 2 giây; **2 giây là mức nhanh nhất có ích**. Chưa đo chạy liên tục lâu.
+- **QUYẾT ĐỊNH chu kỳ (người dùng, ~17:50 giờ VN ngày 20/12/2026): máy bay 30 giây một lượt, cố định** (thay mức 2 phút ghi
+  ở trên; 2.880 lượt/ngày trên adsb.fi). Thiết kế đã thống nhất: tầng 1 adsb.fi theo danh sách ~20 máy bay; tầng 2
+  adsb.lol/OpenSky chỉ gọi cho máy bay mất dấu **khi đang bay**, không gọi khi lần cuối thấy là trên mặt đất; tầng 3 FR24
+  qua tiện ích (đề xuất, người dùng chưa xác nhận) cho tuyến bay và trạng thái đỗ. Server tự lưu vị trí cuối và vệt bay.
+- Các câu hỏi cũ đã được trả lời: theo danh sách cố định (không theo vùng), không dùng cách A, chu kỳ 30 giây. Xem bản chốt.
+
 ## Phân loại tàu 4 nhóm kèm nhãn gốc, v2.5.0, ngày 20/12/2026
 
 - Quyết định của người dùng (theo yêu cầu sếp và khách): chỉ phân 4 nhóm **Container, Tàu rời, Sà lan,
@@ -45,6 +155,48 @@ Cập nhật ngày 20/12/2026 theo giờ Việt Nam. Thư mục làm việc là 
   trường). Thẻ tàu đang chọn có ô chọn **Nhóm**; tàu chỉnh tay hiện `Sà lan (chỉnh tay) · <nhãn gốc>`. Lượt thu
   và `upsert_vessel` không xóa lựa chọn tay; xóa tàu thì mất. Đã kiểm tra: `check_local.py` đạt (thêm chỉnh tay,
   trả về tự gom, nâng cấp DB cũ, HTTP 200/400/404), 63/63 test Node, thử ô chọn trên DB tạm cổng 8772.
+- Sửa nhãn kiểu 4 nút (theo yêu cầu người dùng, 13:00 cùng ngày, CHƯA commit): ô chọn thả xuống được thay bằng nút
+  **Sửa nhãn** mở 4 nút `1 · Sà lan`, `2 · Tàu rời`, `3 · Container`, `4 · Others`; Others mở ô nhập tay nhãn riêng
+  (tối đa 60 ký tự, có thể để trống), kèm `Về tự động` và `Hủy`. Cột mới `vessels.vessel_label_manual` (tự `ALTER`
+  cho DB cũ), `POST /api/vessels/group {mmsi, group, label}`; nhãn riêng chỉ nhận khi `group = other`, đổi sang nhóm
+  khác thì xóa. Nhãn gốc MarineTraffic không bao giờ bị ghi đè: thẻ hiện `Others (chỉnh tay) · <nhãn riêng> · MT:
+  <nhãn gốc>`. `UI_VESSEL_FIELDS` 16 trường. Đã kiểm tra: `check_local.py` đạt, 63/63 test Node, thử trên DB tạm
+  cổng 8772 (nhập nhãn Others, đổi sang Sà lan, về tự động; console không lỗi).
+- **MarineTraffic trả HTTP 429 từ khoảng 12:49 ngày 20/12/2026.** Lượt 12:48 chỉ đạt 61/100, lượt 13:02 đạt 0/100,
+  tất cả báo `khong co dau tau tren ban do`. Đo trên trình duyệt trong ứng dụng (profile khác, cùng IP): bảng tàu
+  vẫn hiện tên và nhãn nhưng mọi yêu cầu `/getData/get_data_json_4/...` trả 429 nên bản đồ không có dấu tàu. Bối
+  cảnh: 4 lượt trong 35 phút (12:30, 12:44, 12:48, 13:02) vì **mỗi lần khởi động server là xếp ngay một lượt**
+  (`restart_crawl_schedule`), rồi lặp mỗi 15 phút (`CRAWL_INTERVAL_SECONDS`); lần khởi động lại lúc 12:47 làm lượt
+  12:48 chạy sát ngay sau lượt 12:44. Extension không nhận 429 là bị chặn nên vẫn chạy tiếp mỗi 15 phút. Không
+  tìm cách vượt giới hạn. Bài học: không khởi động lại server ngay sau một lượt vừa chạy; gom thay đổi rồi khởi
+  động lại một lần. Còn mở: extension nên nhận biết 429 và tự nghỉ.
+- **Lịch thu đổi từ 15 phút sang 60 phút** (người dùng yêu cầu lúc ~13:10 ngày 20/12/2026, sau sự cố 429):
+  `CRAWL_INTERVAL_SECONDS = 60 * 60` trong `app.py`. Server vẫn xếp một lượt ngay khi khởi động. Các ghi chú cũ
+  bên dưới nói "lịch 15 phút" là lịch sử, không còn đúng.
+- **LỊCH THU TỰ ĐỘNG ĐANG TẮT từ 13:29 ngày 20/12/2026** (người dùng: "từ từ đã nhé tắt cái vòng lặp mỗi 1 tiếng
+  đi", để chờ MarineTraffic gỡ 429). Thêm cờ `app.py serve --no-crawl-schedule`: không xếp lượt khi khởi động,
+  không chạy luồng lặp 60 phút; lượt định kỳ dở dang vẫn được dọn. Cờ này đang nằm trong `.claude/launch.json`
+  (cấu hình `ais-hub`). Không có cờ thì hành vi như cũ. Thu theo yêu cầu riêng (thêm tàu, "Lấy vị trí ngay")
+  vẫn hoạt động. **Bật lại:** bỏ cờ khỏi `launch.json` rồi khởi động lại server (sẽ xếp ngay một lượt 100 tàu).
+  Chỉ bật lại khi người dùng nói.
+- **Extension v2.5.1: giảm từ 5 xuống 3 tab song song** (người dùng yêu cầu ~13:15 cùng ngày): `MAX_PARALLEL = 3`
+  trong `background.js`; test `cycle.test.cjs` sửa theo, 63/63 đạt. CHƯA xác nhận trên Chrome: cần người dùng tải
+  lại extension và thấy bản 2.5.1. Lượt 13:11 (sau khởi động lại server) vẫn 0/100; đo lại lúc 13:17 trên trình
+  duyệt trong ứng dụng: trang tự nhảy về vị trí tàu, bảng tàu hiện đủ, nhưng 18 yêu cầu `get_data_json_4` vẫn
+  trả 429 nên không có dấu tàu. Tức là nhìn bằng mắt trang "vẫn chạy" nhưng lớp dấu tàu thì không. Chữ trong popup extension đã sửa nhưng chỉ hiện sau khi
+  tải lại extension.
+- **Trạng thái tối 20/12/2026:** MarineTraffic đã hết 429, lượt 16:56 đạt 98/100. Người dùng tự chạy server
+  bằng cmd, đã bật lại lịch 60 phút (bỏ `--no-crawl-schedule`); cờ này vẫn còn trong `.claude/launch.json`.
+  Database có 101 tàu (người dùng thêm DONG HO 457583000 lúc 17:22, chỉnh tay nhóm Container).
+- **Hộp "Thêm tàu" có ô Nhóm và Nhãn riêng (Others)** (người dùng hỏi ~17:20 ngày 20/12/2026): `/api/import`
+  và `/api/them-tau` nhận thêm `group`, `label` tùy chọn trên mỗi dòng; `add_import` gọi `set_vessel_group`
+  cho dòng "ready". Không gửi thì như cũ. Dòng thiếu shipid (phải tra cứu) KHÔNG lưu nhóm, giao diện có ghi
+  chú; CSV không có cột nhóm. Đã thử trên DB tạm cổng 8772 và trên bản sao DB thật. Backend cần khởi động lại
+  server mới có hiệu lực (giao diện gửi `group` cho server cũ thì bị bỏ qua, không lỗi).
+- **Crawl không ghi đè nhãn chỉnh tay** (đã kiểm chứng bằng 3 lượt nạp thử trên bản sao DB): `save_run` và
+  `upsert_vessel` chỉ ghi `vessel_type`; hai cột `vessel_*_manual` chỉ do `set_vessel_group` ghi.
+- **Thêm tàu phải bấm "Lưu" ở hộp nhập mới vào database**; thẻ "Xem trước · Chưa lưu" chưa ghi gì. Database
+  hiện tại được dựng lại lúc 11:07 ngày 20/12/2026 từ `data/danh-sach-tau.txt` (100 dòng).
 - Còn mở về bảng gom: 3 tàu vào nhóm Sà lan đều không phải sà lan chở hàng — `PTSC GUARDIAN` (`Barge Carrier`,
   tàu chở sà lan), `HOANG SA` (`Crane Barge`), `TRUONG SA` (`Pipe Laying Barge`). 8 tàu `Dry Cargo` là nhãn
   chung của MarineTraffic, có thể gồm tàu rời hoặc tàu hàng tổng hợp. Chờ người dùng quyết định.

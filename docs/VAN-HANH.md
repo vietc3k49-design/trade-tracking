@@ -27,10 +27,10 @@ python -B -u app.py serve --port 8770 --watch-minutes 5
 ```
 
 Mở [AIS Hub](http://127.0.0.1:8770/). Giữ máy thức, Chrome chính và PowerShell
-đang chạy. Server xếp lượt đầu ngay khi khởi động xong và tiếp tục theo mốc 15 phút.
+đang chạy. Server xếp lượt đầu ngay khi khởi động xong và tiếp tục theo mốc 60 phút.
 Chrome hỏi hàng đợi ngay khi tải lại tiện ích và mỗi phút khi đang mở. Khi Chrome bận hoặc chưa mở, server
 giữ tối đa một lượt định kỳ đang chờ hoặc đang chạy. Nút **Lấy vị trí ngay** xếp
-yêu cầu riêng giữa hai lượt. Dừng server bằng `Ctrl+C`. Khi mở lại, mốc 15 phút
+yêu cầu riêng giữa hai lượt. Dừng server bằng `Ctrl+C`. Khi mở lại, mốc 60 phút
 bắt đầu lại. Lượt Chrome đã nhận có thể hoàn tất và lưu JSON dự phòng khi server tắt.
 Khi MarineTraffic hiện trang chặn, tiện ích dừng lượt hiện tại. Sau khi trang công khai
 truy cập lại bình thường, một lượt thử 4 tàu thành công cho phép Chrome nhận việc trở lại.
@@ -56,6 +56,14 @@ lịch sử tọa độ và các job `position` đang chờ, đồng thời ghi 
 để chống tự nạp lại khi đồng bộ danh sách hoặc nhận run cũ (chỉ thêm lại được khi người dùng
 chủ động nhập qua **Thêm tàu**). Bản cập nhật này chỉ thay đổi server/UI; tiện ích Chrome giữ
 nguyên phiên bản **2.4.15**.
+
+Mỗi dòng trong hộp **Thêm tàu vào AIS Hub** có thêm ô **Nhóm** (Tự động / Sà lan / Tàu rời /
+Container / Others) và ô **Nhãn riêng (Others)**, chỉ nhập được khi chọn Others, tối đa 60 ký tự.
+Chọn nhóm ở đây tương đương bấm **Sửa nhãn** sau khi lưu. Để **Tự động** thì server gom nhóm
+theo nhãn loại tàu công khai của MarineTraffic. Dòng thiếu shipid phải tra cứu MarineTraffic
+trước nên nhóm chưa được lưu; chọn lại nhóm sau khi tra cứu xong. CSV dán vào không có cột
+nhóm, chọn nhóm trên từng dòng sau khi dán. `POST /api/import` nhận thêm hai trường tùy chọn
+`group` và `label` trên mỗi phần tử `rows`; không gửi thì hoạt động như cũ.
 
 Tuổi AIS trên bản đồ tính từ nhãn công khai tại thời điểm đọc và đồng hồ hiện tại.
 Khi bảng AIS chưa xuất hiện trên bản đồ ở tab nền, tiện ích lấy dòng công khai
