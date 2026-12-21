@@ -80,7 +80,11 @@ function fixture(o={}) {
    setInterval:f=>{const id=++nextInterval;intervals.set(id,f);return id;},clearInterval:id=>intervals.delete(id),
    importScripts:(...names)=>names.forEach(n=>vm.runInContext(src(n),ctx))});
  vm.runInContext(src("background.js").replace("SCRIPT_TIMEOUT_MS = 10000","SCRIPT_TIMEOUT_MS = 50")
-   .replace("MAP_MARKER_TIMEOUT_MS = 15000","MAP_MARKER_TIMEOUT_MS = 150"),ctx);
+   .replace("MAP_MARKER_TIMEOUT_MS = 15000","MAP_MARKER_TIMEOUT_MS = 150").replace("PANEL_WAIT_MS = 5000","PANEL_WAIT_MS = "+(o.panelWait??0)),ctx);
+ // Tra shipid công khai (tầng 2): mặc định không tìm thấy; test tự đặt o.lookup để giả lập.
+ st.lookups=[];st.realLookup=ctx.lookupByNameAndMmsi;
+ ctx.lookupByNameAndMmsi=async(name,mmsi,opts)=>{st.lookups.push({name,mmsi,lane:opts?.lane,budget:opts?.deadline-Date.now()});
+   return o.lookup?await o.lookup(name,mmsi,opts,st):{error:'Chưa tìm thấy hồ sơ công khai khớp cả tên và MMSI.'};};
  st.run=async limit=>{await ctx.runCycle(limit);assert.equal(onUpdated.listeners.size+onRemoved.listeners.size,0);assert.equal(st.active.size,0);assert.equal(intervals.size,0);assert.equal(st.storage.state.running,false);return st.payload.vessels};
  st.stop=()=>onMessage.emit({type:"stop"},null,()=>{});
  st.status=()=>new Promise(resolve=>onMessage.emit({type:"status"},null,resolve));
@@ -91,14 +95,19 @@ function fixture(o={}) {
  st.ctx=ctx;
  return st;
 }
+const RECORD_KEYS=['mmsi','name','shipid','status','ais_received_at','lat','lon','coordinate_source','speed_kn','course_deg','heading_deg','nav_status','draught_m','origin_port','atd','destination_port','eta','imo','callsign','flag','origin_locode','destination_locode','ais_source'];
 test("100 vessels, missing ship ID, 3 parallel tabs, ordered schema and timestamp",async()=>{
  const s=fixture(),vs=await s.run(0);assert.equal(vs.length,100);assert.equal(s.peak,3);assert.equal(s.created,99);assert.equal(s.closed,99);
  assert.equal(vs.filter(v=>v.status==="ok").length,99);
  for(const v of vs){
    if(!v.shipid){assert.equal(v.ais_received_at,null);assert.equal(v.lat,null);continue;}
    assert.equal(v.ais_received_at,s.payload.collected_at);assert.equal(v.lat,17.8425);assert.equal(v.lon,106.4719);
-   assert.deepEqual(Object.keys(v),['mmsi','name','shipid','status','ais_received_at','lat','lon','coordinate_source','speed_kn','course_deg','heading_deg','nav_status','draught_m','origin_port','atd','destination_port','eta','position_read_at','ais_age_seconds_at_read']);
+   assert.deepEqual(Object.keys(v),['mmsi','name','shipid','status','ais_received_at','lat','lon','coordinate_source','speed_kn','course_deg','heading_deg','nav_status','draught_m','origin_port','atd','destination_port','eta','imo','callsign','flag','origin_locode','destination_locode','ais_source','position_read_at','ais_age_seconds_at_read']);
  }
+ const vifish=vs.find(v=>!v.shipid);
+ assert.deepEqual(Object.keys(vifish),[...RECORD_KEYS,'error']);
+ assert.equal(vifish.shipid,null);assert.equal(vifish.error,'khong tra duoc shipid: chua tim thay ho so cong khai khop ca ten va MMSI');
+ assert.deepEqual(s.lookups.map(l=>[l.name,l.mmsi,l.lane]),[['VIFISH 24','574952599','scheduled']]);
  assert.equal(vs[0].shipid,6659092);assert.equal(s.posts,1);assert.equal(s.downloads,0);
  assert.deepEqual(s.progress[0],{done:0,total:100,ok:0,errors:0});
  assert.ok(s.progress.some(update=>update.done>0 && update.done<100));
@@ -107,7 +116,7 @@ test("100 vessels, missing ship ID, 3 parallel tabs, ordered schema and timestam
  assert.equal(finalProgress.total,100);
  assert.equal(finalProgress.ok,99);
  assert.equal(finalProgress.errors,1);
- assert.match(finalProgress.last_error,/chua co shipid/);
+ assert.match(finalProgress.last_error,/khong tra duoc shipid/);
  assert.ok(s.progress.every((update,index)=>update.ok+update.errors===update.done &&
    (index===0 || update.done>s.progress[index-1].done)));
 });
@@ -178,7 +187,10 @@ test("4-vessel cap + failed POST falls back to same JSON",async()=>{
 });
 test("trigger limit and deduplication",async()=>{
  const s=fixture();Object.assign(s.storage,{github_token:'dummy',muse_trigger_mode:true});
- await s.ctx.pollTrigger();await tick(35);await s.ctx.pollTrigger();await tick(15);assert.equal(s.created,4);assert.equal(s.posts,1);
+ await s.ctx.pollTrigger();await tick(35);await s.ctx.pollTrigger();
+ // Chờ lượt chạy xong theo điều kiện thay vì một mốc cố định (tránh lỗi ngẫu nhiên khi máy bận).
+ for(let i=0;i<100&&(s.posts<1||s.storage.state?.running);i++)await tick(10);
+ assert.equal(s.created,4);assert.equal(s.posts,1);
 });
 test("upgrade clears Chrome's old timer and polls the server for new work",async()=>{
  const s=fixture();
@@ -254,7 +266,8 @@ test('stablePosition preserves explicit no-marker/duplicate errors without timeo
  assert.equal(vUnstable.error,'timeout: dau tau chua on dinh');
 });
 test('temporary missing marker resets first sample, retries tab close',async()=>{
- const s=fixture({sample:(v,s)=>s.probes===2?{error:'loading'}:v,retry:true});const [v]=await s.run(1);assert.equal(s.probes,4);assert.equal(s.closed,1);assert.equal(v.status,'ok');
+ // Không có bảng tàu: từ v2.6.4 đọc tiếp tới hạn chung nên số lần đọc ≥ 4 (trước là đúng 4).
+ const s=fixture({sample:(v,s)=>s.probes===2?{error:'loading'}:v,retry:true});const [v]=await s.run(1);assert.ok(s.probes>=4,String(s.probes));assert.equal(s.closed,1);assert.equal(v.status,'ok');
 });
 test('timed-out tabs.create releases tabsCreating and closes late orphaned tabs', {timeout:3000}, async()=>{
  let releaseLate;
@@ -582,4 +595,238 @@ test('crawlOne reads the vessel type only when the server marks it missing, pane
  assert.equal(second.status,'ok');
  assert.equal(details.length,1);
  assert.equal(blank.active.size,0);
+});
+
+// Từ v2.6.0: bảng tàu công khai được đọc mỗi lượt, chỉ nhận khi MMSI khớp.
+const FULL_PANEL=`XIN DAN DONG
+Container Ship
+IMO 9312597 · MMSI 413153000 · Call Sign BPBY
+China
+Latest AIS information
+AIS Roaming 2h 31mins ago
+Navigational status Underway using Engine
+Load status Upgrade to unlock
+Draught 12 m
+Speed 17.5 kn
+Wind -
+Heading | Course 268 ° | 268 °
+Lat/Long Upgrade to unlock
+Vessel LT 20 Dec '26 19:52 (UTC-11)
+Current voyage
+Seattle US SEA
+CN TXG Tianjin
+ATD 13 Dec '26 05:54 (UTC-8)
+Rep. ETA 31 Dec '26 13:00 (UTC+8)
+Calc. ETA Upgrade to unlock`;
+const XIN={mmsi:'413153000',name:'XIN DAN DONG',shipid:123456};
+test('crawlOne reads public panel fields on every crawl and keeps marker coordinates', {timeout:3000}, async()=>{
+ const wants=[];
+ const s=fixture({sample:(v,st)=>({...v,panelText:FULL_PANEL})});
+ const exec=s.ctx.chrome.scripting.executeScript;
+ s.ctx.chrome.scripting.executeScript=async opts=>{wants.push(opts.args[2]);return exec(opts);};
+ const details=[];s.ctx.fetchPublicDetails=async(...a)=>{details.push(a);return null;};
+ const r=await s.ctx.crawlOne({...XIN,vessel_type:'Container Ship'});
+ assert.equal(r.status,'ok');
+ assert.equal(r.lat,17.8425);assert.equal(r.lon,106.4719);assert.equal(r.coordinate_source,'marinetraffic_map');
+ assert.equal(r.ais_received_at,null,'crawlOne khong dat ais_received_at');
+ assert.equal(r.speed_kn,17.5);assert.equal(r.course_deg,268);assert.equal(r.heading_deg,268);
+ assert.equal(r.nav_status,'Underway using Engine');assert.equal(r.draught_m,12);
+ assert.equal(r.origin_port,'Seattle');assert.equal(r.origin_locode,'US SEA');
+ assert.equal(r.destination_port,'Tianjin');assert.equal(r.destination_locode,'CN TXG');
+ assert.equal(r.atd,'2026-12-13T05:54:00-08:00');assert.equal(r.eta,'2026-12-31T13:00:00+08:00');
+ assert.equal(r.imo,'9312597');assert.equal(r.callsign,'BPBY');assert.equal(r.flag,'China');assert.equal(r.ais_source,'Roaming');
+ assert.equal('panel_text' in r,false,'v2.6.1: khong gui chu bang tau');
+ assert.deepEqual(Object.keys(r),[...RECORD_KEYS,'position_read_at','ais_age_seconds_at_read']);
+ assert.equal(r.ais_age_seconds_at_read,360,'tuoi AIS cua ban do van uu tien');
+ assert.equal('vessel_type' in r,false,'tau da co nhan: khong them khoa vessel_type');
+ assert.ok(wants.length>0 && wants.every(w=>w===true));
+ assert.equal(details.length,0);
+ // Thiếu nhãn: lấy nhãn từ cùng bảng.
+ const typed=await s.ctx.crawlOne({...XIN,vessel_type:null});
+ assert.equal(typed.vessel_type,'Container Ship');assert.equal(typed.speed_kn,17.5);
+ assert.equal(s.active.size,0);
+});
+test('panel AIS age fills a missing map age and avoids the profile tab', {timeout:3000}, async()=>{
+ const s=fixture({sample:v=>({...v,ageLabel:null,panelText:FULL_PANEL})});
+ const details=[];s.ctx.fetchPublicDetails=async(...a)=>{details.push(a);return null;};
+ const r=await s.ctx.crawlOne(XIN);
+ assert.equal(r.ais_age_seconds_at_read,2*3600+31*60);
+ assert.equal(details.length,0);
+});
+test('panel of another MMSI leaves every panel field null', {timeout:3000}, async()=>{
+ const s=fixture({sample:v=>({...v,panelText:FULL_PANEL.replace('413153000','574710294')})});
+ s.ctx.fetchPublicDetails=async()=>null;
+ const r=await s.ctx.crawlOne(XIN);
+ assert.equal(r.status,'ok');assert.equal(r.lat,17.8425);
+ for(const k of ['speed_kn','course_deg','heading_deg','nav_status','draught_m','origin_port','atd','destination_port','eta',
+   'imo','callsign','flag','origin_locode','destination_locode','ais_source'])assert.equal(r[k],null,k);
+ assert.equal('panel_text' in r,false);
+ const none=await fixture({}).ctx.crawlOne(XIN);
+ assert.equal(none.status,'ok');assert.equal('panel_text' in none,false);assert.equal(none.speed_kn,null);
+});
+test('stablePosition waits for the voyage part of the panel within the marker budget', {timeout:3000}, async()=>{
+ const header=FULL_PANEL.split('\nLatest AIS information')[0];
+ const partial=FULL_PANEL.split('\nCurrent voyage')[0];
+ const s=fixture({panelWait:140,sample:(v,st)=>({...v,panelText:st.probes<=2?header:st.probes<=4?partial:FULL_PANEL})});
+ const r=await s.ctx.crawlOne(XIN);
+ assert.equal(r.status,'ok');
+ assert.equal(r.destination_port,'Tianjin');assert.equal(r.eta,'2026-12-31T13:00:00+08:00');
+ assert.ok(s.probes>=6,'doc lai den khi bang khong doi giua hai lan');
+ // Bảng không bao giờ đầy đủ: hết hạn chờ vẫn trả tọa độ với phần đã đọc được.
+ const t=fixture({sample:v=>({...v,panelText:header})});
+ const r2=await t.ctx.crawlOne(XIN);
+ assert.equal(r2.status,'ok');assert.equal(r2.lat,17.8425);assert.equal(r2.imo,'9312597');assert.equal(r2.speed_kn,null);
+ // Bảng chưa có hành trình mà không đổi qua 3 lần đọc: KHÔNG trả sớm (lỗi THUAN TRUNG 16 ngày 21/12),
+ // chờ tới hết PANEL_WAIT_MS rồi mới dùng phần đã đọc được.
+ const small=fixture({panelWait:140,sample:v=>({...v,panelText:partial})});
+ const r3=await small.ctx.crawlOne(XIN);
+ assert.equal(r3.speed_kn,17.5);assert.equal(r3.origin_port,null);assert.ok(small.probes>3,String(small.probes));
+ // Hành trình hiện muộn (sau 4 lần đọc bảng thiếu không đổi) vẫn được đọc.
+ const late=fixture({panelWait:140,sample:(v,st)=>({...v,panelText:st.probes<=4?partial:FULL_PANEL})});
+ const r4=await late.ctx.crawlOne(XIN);
+ assert.equal(r4.destination_port,'Tianjin');assert.ok(r4.origin_port,'co cang di');
+ // Một lần executeScript treo SAU khi tọa độ đã ổn định (RAP GHE 38 ngày 21/12): vẫn trả tọa độ.
+ const hung=fixture({panelWait:140,sample:(v,st)=>st.probes===3?new Promise(()=>{}):({...v,panelText:partial})});
+ const r5=await hung.ctx.crawlOne(XIN);
+ assert.equal(r5.status,'ok');assert.equal(r5.lat,17.8425);assert.equal(r5.speed_kn,17.5);
+ // v2.6.4: chưa thấy bảng nào thì chờ tới hạn chung (không dừng ở PANEL_WAIT_MS); bản ghi không thêm khóa.
+ const nopanel=fixture({panelWait:20,sample:v=>({...v,panelText:null})});
+ const r7=await nopanel.ctx.crawlOne(XIN);
+ assert.equal(r7.status,'ok');assert.equal(r7.lat,17.8425);assert.equal(r7.speed_kn,null);
+ assert.equal('panel_note' in r7,false);assert.ok(nopanel.probes>=5,String(nopanel.probes));
+ // Lần đọc chậm sau khi ổn định, bảng đủ hiện ở lần sau: vẫn lấy được bảng.
+ const lateHung=fixture({panelWait:20,sample:(v,st)=>st.probes===3?new Promise(r=>setTimeout(()=>r({...v,panelText:null}),40)):({...v,panelText:st.probes<3?null:FULL_PANEL})});
+ const r8=await lateHung.ctx.crawlOne(XIN);
+ assert.equal(r8.destination_port,'Tianjin');
+ // Treo TRƯỚC khi ổn định và treo mãi: vẫn là lỗi timeout marker (nhóm tab_timeout) như cũ.
+ const dead=fixture({sample:()=>new Promise(()=>{})});
+ await assert.rejects(dead.ctx.crawlOne(XIN),/timeout marker/);
+});
+
+// v2.6.1 (tầng 2): tàu chỉ có MMSI + tên thì tra shipid công khai trước khi mở bản đồ.
+const NO_ID={mmsi:'574952599',name:'VIFISH 24',shipid:null};
+const unique=(shipid=7001234)=>async(name,mmsi)=>({candidates:[{shipid:String(shipid),name,mmsi}]});
+test('missing shipid + unique public lookup: crawl with that shipid and return it in the record', {timeout:3000}, async()=>{
+ const urls=[];
+ const s=fixture({lookup:unique(),onCreate:(id,url)=>urls.push(url)});
+ const r=await s.ctx.crawlOne(NO_ID);
+ assert.equal(r.status,'ok');
+ assert.equal(r.shipid,7001234);assert.equal(typeof r.shipid,'number');
+ assert.equal(r.lat,17.8425);assert.equal(r.lon,106.4719);
+ assert.deepEqual(urls,['https://www.marinetraffic.com/en/ais/home/zoom:17/shipid:7001234']);
+ assert.deepEqual(Object.keys(r),[...RECORD_KEYS,'position_read_at','ais_age_seconds_at_read']);
+ assert.equal('panel_text' in r,false);
+ assert.equal(s.lookups.length,1);
+ assert.equal(s.lookups[0].lane,'scheduled');
+ assert.ok(s.lookups[0].budget>0 && s.lookups[0].budget<=90000,'co han chung cho viec tra');
+ assert.equal(s.active.size,0);
+ // Bộ nhớ đệm: cùng tàu trong cùng service worker không tra lại.
+ const again=await s.ctx.crawlOne(NO_ID,'priority');
+ assert.equal(again.status,'ok');assert.equal(again.shipid,7001234);
+ assert.equal(s.lookups.length,1);
+ assert.equal(s.created,2);
+});
+test('scheduled cycle sends the resolved shipid to ingest and keeps record order', {timeout:3000}, async()=>{
+ const s=fixture({lookup:unique(8123456)});
+ await s.ctx.runCycle(0,[{mmsi:'574710294',name:'P1',shipid:6659092},{...NO_ID}]);
+ const [a,b]=s.payload.vessels;
+ assert.equal(a.status,'ok');assert.equal(a.shipid,6659092);
+ assert.equal(b.status,'ok');assert.equal(b.shipid,8123456);
+ assert.equal(b.ais_received_at,s.payload.collected_at);
+ for(const v of s.payload.vessels){
+   assert.deepEqual(Object.keys(v),[...RECORD_KEYS,'position_read_at','ais_age_seconds_at_read']);
+ }
+ assert.ok(!JSON.stringify(s.payload).includes('panel_text'));
+ assert.equal(s.lookups.length,1);assert.equal(s.created,2);assert.equal(s.active.size,0);
+});
+test('lookup error: error record with shipid null, no map tab, failure cached for 6 hours', {timeout:3000}, async()=>{
+ const s=fixture({lookup:async()=>({error:'Có nhiều hồ sơ khớp cả tên và MMSI.'})});
+ const r=await s.ctx.crawlOne(NO_ID);
+ assert.equal(r.status,'error');
+ assert.equal(r.error,'khong tra duoc shipid: co nhieu ho so khop ca ten va MMSI');
+ assert.match(r.error,/^[\x20-\x7e]+$/,'loi ASCII');
+ assert.equal(r.shipid,null);assert.equal(r.lat,null);assert.equal(r.ais_received_at,null);
+ assert.deepEqual(Object.keys(r),[...RECORD_KEYS,'error']);
+ assert.equal(s.created,0,'khong mo tab ban do');
+ // Lần sau trong 6 giờ: không tra lại, vẫn báo cùng lý do.
+ const again=await s.ctx.crawlOne(NO_ID);
+ assert.equal(again.error,r.error);
+ assert.equal(s.lookups.length,1);
+ assert.equal(s.created,0);
+ // Lưu vào storage để worker khởi động lại vẫn nhớ.
+ const saved=s.storage.shipid_lookup_failed;
+ assert.ok(saved && saved['574952599|VIFISH 24']);
+ assert.equal(saved['574952599|VIFISH 24'].reason,'co nhieu ho so khop ca ten va MMSI');
+ // Worker mới (bộ nhớ trống) đọc lại lỗi đã lưu, không tra lại.
+ const fresh=fixture({lookup:unique()});
+ fresh.storage.shipid_lookup_failed=JSON.parse(JSON.stringify(saved));
+ const r2=await fresh.ctx.crawlOne(NO_ID);
+ assert.equal(r2.error,r.error);assert.equal(fresh.lookups.length,0);assert.equal(fresh.created,0);
+ // Hết 6 giờ thì tra lại.
+ const old=fixture({lookup:unique()});
+ old.storage.shipid_lookup_failed={'574952599|VIFISH 24':{at:Date.now()-6*3600*1000-1,reason:'x'}};
+ const r3=await old.ctx.crawlOne(NO_ID);
+ assert.equal(r3.status,'ok');assert.equal(old.lookups.length,1);
+});
+test('thrown lookup and non-unique result become error records; tab-capacity errors are not cached', {timeout:3000}, async()=>{
+ const many=fixture({lookup:async(name,mmsi)=>({candidates:[{shipid:1,name,mmsi},{shipid:2,name,mmsi}]})});
+ const m=await many.ctx.crawlOne(NO_ID);
+ assert.equal(m.error,'khong tra duoc shipid: nhieu ket qua');assert.equal(many.created,0);
+ const bad=fixture({lookup:async(name,mmsi)=>({candidates:[{shipid:'abc',name,mmsi}]})});
+ assert.equal((await bad.ctx.crawlOne(NO_ID)).error,'khong tra duoc shipid: shipid khong hop le');
+ let calls=0;
+ const busy=fixture({lookup:async()=>{calls++;throw Error('Da du 3 tab thu thap');}});
+ const b1=await busy.ctx.crawlOne(NO_ID);
+ assert.equal(b1.error,'khong tra duoc shipid: da du 3 tab thu thap');
+ await busy.ctx.crawlOne(NO_ID);
+ assert.equal(calls,2,'loi tam thoi khong giu 6 gio');
+ assert.equal(busy.created,0);
+});
+test('no lookup without a 9-digit MMSI and a real name', {timeout:3000}, async()=>{
+ const s=fixture({lookup:unique()});
+ for(const v of [{mmsi:'574952599',name:'',shipid:null},{mmsi:'574952599',name:'574952599',shipid:null},
+   {mmsi:'574952599',name:'Tàu · 574952599',shipid:null},{mmsi:'12345',name:'VIFISH 24',shipid:null},{mmsi:'',name:'VIFISH 24'}]){
+   const r=await s.ctx.crawlOne(v);
+   assert.equal(r.status,'error');assert.equal(r.error,'chua co shipid');assert.equal(r.shipid,null);
+ }
+ assert.equal(s.lookups.length,0);assert.equal(s.created,0);
+});
+test('stop during lookup returns the stop reason, opens no map tab and caches nothing', {timeout:3000}, async()=>{
+ const s2=fixture({lookup:async()=>{s2.stop();return {error:'da dung boi nguoi dung'};}});
+ const r=await s2.ctx.crawlOne(NO_ID);
+ assert.equal(r.error,'da dung boi nguoi dung');
+ assert.equal(s2.created,0);
+ assert.equal(s2.storage.shipid_lookup_failed,undefined);
+});
+test('at most 10 shipid lookups per cycle; the rest wait for the next cycle', {timeout:5000}, async()=>{
+ const vessels=Array.from({length:12},(_,i)=>({mmsi:String(574900000+i),name:'TAU MOI '+i,shipid:null}));
+ const s=fixture({lookup:async()=>({error:'Chưa tìm thấy hồ sơ công khai khớp cả tên và MMSI.'})});
+ await s.ctx.runCycle(0,vessels);
+ assert.equal(s.lookups.length,10);
+ const capped=s.payload.vessels.filter(v=>/da tra du 10 tau/.test(v.error));
+ assert.equal(capped.length,2);
+ assert.equal(s.created,0);
+ // Tàu bị giới hạn không bị giữ lỗi 6 giờ.
+ assert.equal(Object.keys(s.storage.shipid_lookup_failed).length,10);
+});
+test('real lookupByNameAndMmsi passes the crawl lane to search and profile tabs and honours the deadline', {timeout:3000}, async()=>{
+ const s=fixture();
+ const seen=[];
+ s.ctx.searchPublicCandidates=async(query,lane)=>{seen.push(['search',query,lane]);return [{shipid:'7001234',name:'VIFISH 24',mmsi:null}];};
+ s.ctx.fetchPublicDetails=async(shipid,...rest)=>{seen.push(['details',shipid,...rest]);return {mmsi:'574952599',name:'VIFISH 24'};};
+ s.ctx.lookupByNameAndMmsi=s.realLookup;
+ const r=await s.ctx.crawlOne(NO_ID,'priority');
+ assert.equal(r.status,'ok');assert.equal(r.shipid,7001234);
+ assert.deepEqual(seen,[['search','VIFISH 24','priority'],['details','7001234',false,true,false,'priority']]);
+ const late=await s.realLookup('VIFISH 24','574952599',{lane:'scheduled',deadline:Date.now()-1});
+ assert.equal(late.error,'het thoi gian tra shipid');
+ assert.equal(seen.length,2);
+});
+test('popup test-4 summary marks a newly resolved shipid', {timeout:3000}, async()=>{
+ const s=fixture({lookup:unique(7001234)});
+ await s.ctx.runCycle(4,[{mmsi:'574710294',name:'P1',shipid:6659092},{...NO_ID}]);
+ const samples=s.storage.state.samples;
+ assert.equal(samples.length,2);
+ assert.ok(!/shipid moi/.test(samples[0]));
+ assert.match(samples[1],/^VIFISH 24 · 17\.8425, 106\.4719 · .* · shipid moi 7001234$/);
 });

@@ -36,7 +36,8 @@ function readPublicSearch(action, value, blockMarkers) {
   return {candidates: [...results.values()].slice(0, 10)};
 }
 
-async function searchPublicCandidates(query) {
+// lane (tùy chọn): làn tab của người gọi ("scheduled"/"priority"); bỏ trống giữ cách cũ.
+async function searchPublicCandidates(query, lane) {
   async function read(tabId, action, value, deadline) {
     const [{result} = {}] = await withTimeout(chrome.scripting.executeScript({
       target: {tabId}, world: "MAIN", func: readPublicSearch, args: [action, value, BLOCK_MARKERS],
@@ -49,7 +50,7 @@ async function searchPublicCandidates(query) {
   }
 
   const base = "https://www.marinetraffic.com/en/ais/home/";
-  const tabId = await openMapTab(base);
+  const tabId = await openMapTab(base, lane);
   let candidates = [];
   try {
     await waitTabLoaded(tabId);
@@ -74,21 +75,26 @@ function normalizedVesselName(name) {
   return name.normalize("NFKC").trim().replace(/\s+/g, " ").toUpperCase();
 }
 
-async function lookupByNameAndMmsi(name, mmsi) {
+// options.lane: làn tab của người gọi. options.deadline: hạn chung (ms) kiểm tra giữa các bước;
+// mỗi bước (tìm kiếm, hồ sơ) vẫn có hạn cứng riêng và luôn đóng tab.
+async function lookupByNameAndMmsi(name, mmsi, options = {}) {
+  const {lane, deadline} = options || {};
+  const expired = () => Number.isFinite(deadline) && Date.now() >= deadline;
+  const halt = () => stopReason() || (expired() ? "het thoi gian tra shipid" : "");
   const expectedName = normalizedVesselName(name);
   const inspected = new Map();
   const matches = new Map();
   let incomplete = false;
 
   for (const byName of [true, false]) {
-    if (stopReason()) return {error: stopReason()};
-    const found = await searchPublicCandidates(byName ? name : mmsi);
+    if (halt()) return {error: halt()};
+    const found = await searchPublicCandidates(byName ? name : mmsi, lane);
     const candidates = byName ? found.filter(candidate => normalizedVesselName(candidate.name) === expectedName) : found;
     for (const candidate of candidates) {
-      if (stopReason()) return {error: stopReason()};
+      if (halt()) return {error: halt()};
       if (!inspected.has(candidate.shipid) && inspected.size < 5) {
         let details = null;
-        try { details = await fetchPublicDetails(candidate.shipid, false, true); }
+        try { details = await fetchPublicDetails(candidate.shipid, false, true, false, lane); }
         catch (error) { console.warn(`Không đọc được hồ sơ tàu ${candidate.shipid}:`, String(error)); }
         inspected.set(candidate.shipid, details);
       }
@@ -166,10 +172,10 @@ function parsePublicAge(label) {
     sum + Number(value) * {d: 86400, h: 3600, m: 60, s: 1}[unit[0].toLowerCase()], 0) : null;
 }
 
-async function fetchPublicDetails(shipid, requireAge, requireName = false, requireType = false) {
+async function fetchPublicDetails(shipid, requireAge, requireName = false, requireType = false, lane) {
   let tabId;
   try {
-    tabId = await openMapTab(`https://www.marinetraffic.com/en/ais/details/ships/shipid:${shipid}`);
+    tabId = await openMapTab(`https://www.marinetraffic.com/en/ais/details/ships/shipid:${shipid}`, lane);
     await waitTabLoaded(tabId);
     const deadline = Date.now() + 8000;
     let identity = null;

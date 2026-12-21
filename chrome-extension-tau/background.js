@@ -1,6 +1,6 @@
 // Chỉ lấy vị trí của dấu tàu đang hiển thị trên bản đồ.
 // Giữ nguyên dữ liệu định danh từ danh sách, không đọc các trường trả phí.
-importScripts("danh-sach-fallback.js", "vessel-type.js", "map-marker.js", "public-search.js");
+importScripts("danh-sach-fallback.js", "vessel-type.js", "panel-fields.js", "map-marker.js", "public-search.js");
 
 const SERVER = "http://127.0.0.1:8770";
 const LOCAL_ORIGIN = "http://127.0.0.1:8770/";
@@ -22,17 +22,34 @@ const SOURCE_MISSING_ERRORS = new Set([
 const MAX_PARALLEL = 3;
 const LOAD_TIMEOUT_MS = 30000;
 const SCRIPT_TIMEOUT_MS = 10000;
-// Dấu tàu trên bản đồ có thể hiện trễ sau khi trang tải xong (gồm cả 3 giây chờ nhãn loại tàu).
+// Dấu tàu trên bản đồ có thể hiện trễ sau khi trang tải xong (gồm cả tối đa 3 giây chờ bảng tàu).
 const MAP_MARKER_TIMEOUT_MS = 15000;
 const POPUP_STORAGE_TIMEOUT_MS = 1500;
 const DOWNLOAD_TIMEOUT_MS = 10000;
 const MAX_RECENT_ERRORS = 5;
 const MAX_ERROR_LEN = 160;
-// Nhãn loại tàu: chờ thêm bảng tàu tối đa 3 giây, và mỗi tàu chỉ mở trang hồ sơ
+// Bảng tàu công khai: sau khi tọa độ ổn định, chờ bảng hiện đủ thêm tối đa 5 giây
+// (vẫn nằm trong hạn MAP_MARKER_TIMEOUT_MS). Nhãn loại tàu: mỗi tàu chỉ mở trang hồ sơ
 // dự phòng một lần trong 6 giờ nếu vẫn chưa đọc được nhãn.
-const TYPE_PANEL_WAIT_MS = 3000;
+const PANEL_WAIT_MS = 5000;
+const MARKER_PROBE_TIMEOUT_MS = 4000;
 const TYPE_DETAILS_RETRY_MS = 6 * 3600 * 1000;
 const typeDetailsTried = new Map();
+// Tầng 2 (v2.6.1): tàu chỉ có MMSI + tên thật thì tra shipid công khai một lần
+// (lookupByNameAndMmsi: chỉ nhận khi đúng một hồ sơ khớp cả tên và MMSI).
+// - Kết quả tốt giữ trong bộ nhớ suốt đời service worker; server lưu shipid từ bản ghi.
+// - Tra lỗi thì chờ 6 giờ mới tra lại (lưu cả vào storage để không mất khi worker ngủ).
+// - Mỗi lượt tra tối đa MAX_SHIPID_LOOKUPS_PER_CYCLE tàu, mỗi tàu tối đa
+//   SHIPID_LOOKUP_BUDGET_MS (mỗi bước mở tab vẫn có hạn cứng riêng, tab đóng kể cả lỗi).
+const SHIPID_LOOKUP_RETRY_MS = 6 * 3600 * 1000;
+const SHIPID_LOOKUP_BUDGET_MS = 90000;
+const MAX_SHIPID_LOOKUPS_PER_CYCLE = 10;
+const MAX_SHIPID_FAILURES_SAVED = 500;
+const resolvedShipids = new Map();
+const shipidLookupFailed = new Map();
+const shipidLookupsInFlight = new Map();
+let shipidLookupsThisCycle = 0;
+let shipidFailuresLoad = null;
 let running = false;
 let cancelRequested = false;
 let blockDetected = false;
@@ -438,15 +455,57 @@ function stopReason() {
   return cancelRequested ? "da dung boi nguoi dung" : blockDetected ? "dung do bi chan" : "";
 }
 
+// Gộp các trường công khai của bảng tàu (chỉ khi MMSI khớp) vào kết quả tọa độ.
+// Tọa độ vẫn là của dấu tàu; không dùng dòng Lat/Long của bảng.
+function withPanelFields(stable, panelText, v, wantType) {
+  const out = {...stable, ...parsePanelFields(panelText, v.mmsi)};
+  if (out.ais_age_seconds_at_read === null) {
+    // Bản đồ không hiện tuổi AIS ngoài bảng: dùng dòng "AIS Roaming/Terrestrial/Satellite ... ago"
+    // của đúng tàu trong bảng, tránh mở thêm trang hồ sơ.
+    const age = parsePublicAge(panelAgeLabel(panelText, v.mmsi));
+    if (age !== null) out.ais_age_seconds_at_read = age;
+  }
+  if (wantType) {
+    const vesselType = parsePanelVesselType(panelText, v.mmsi);
+    if (vesselType) out.vessel_type = vesselType;
+  }
+  return out;
+}
+
 async function stablePosition(tabId, v, wantType = false) {
   // Một hạn chung kể cả khi executeScript bị treo hoặc dấu tàu xuất hiện trễ.
   const deadline = Date.now() + MAP_MARKER_TIMEOUT_MS;
   let prev = null, error = "dau tau chua on dinh";
-  let stable = null, typeWaitUntil = 0;
+  let stable = null, panelWaitUntil = 0, panel = null, panelRepeats = 0, hungProbes = 0;
+  // Hết chờ bảng: có bảng đúng MMSI (dù thiếu hành trình) thì chờ PANEL_WAIT_MS sau khi tọa độ ổn định;
+  // CHƯA thấy bảng nào thì chờ tới hạn chung (đo thật 21/12: RAP GHE 38 có tọa độ nhưng mất hết trường
+  // 2 lượt liền khi máy lag, dù web vẫn hiện đủ bảng và bộ tách đọc đúng).
+  const panelWaitOver = () => Date.now() >= (panel ? panelWaitUntil : deadline);
+  const finish = () => {
+    const out = withPanelFields(stable, panel, v, wantType);
+    // Chẩn đoán chỉ ghi ra console service worker; không thêm khóa vào bản ghi (giữ hợp đồng ingest).
+    const note = !panel ? "khong thay bang tau" :
+      !/\bCurrent voyage\b[\s\S]*\bETA\b/.test(panel) ? "bang thieu hanh trinh" : "";
+    if (note) console.warn("[tau]", v.mmsi, note, hungProbes ? `(doc treo ${hungProbes} lan)` : "");
+    return out;
+  };
   while (Date.now() < deadline && !stopReason()) {
-    const [{result: pos} = {}] = await withTimeout(chrome.scripting.executeScript({
-      target: {tabId}, world: "MAIN", func: readVisibleMarker, args: [v.shipid, BLOCK_MARKERS, wantType],
-    }), Math.max(1, deadline - Date.now()), "marker");
+    // Mỗi lần đọc có hạn riêng (đo thật 21/12: RAP GHE 38 có 1 lần executeScript treo tới hết hạn
+    // 15 s nên mất cả tàu). Lần đọc treo thì đọc lại; tọa độ đã ổn định và hết chờ bảng thì trả với
+    // bảng đọc được gần nhất; hết hạn chung mà chưa ổn định mới báo lỗi "timeout marker" như cũ.
+    let pos;
+    try {
+      [{result: pos} = {}] = await withTimeout(chrome.scripting.executeScript({
+        target: {tabId}, world: "MAIN", func: readVisibleMarker, args: [v.shipid, BLOCK_MARKERS, true],
+      }), Math.max(1, Math.min(MARKER_PROBE_TIMEOUT_MS, deadline - Date.now())), "marker");
+    } catch (err) {
+      if (!String(err?.message || "").startsWith("timeout marker")) throw err;
+      hungProbes++;
+      if (stable && !stopReason() && (panelWaitOver() || Date.now() >= deadline)) return finish();
+      if (Date.now() >= deadline || stopReason()) throw err;
+      prev = null;
+      continue;
+    }
 
     if (pos?.error === "blocked") {
       blockDetected = true;
@@ -455,6 +514,12 @@ async function stablePosition(tabId, v, wantType = false) {
     }
     if (stopReason()) break;
     if (v.mmsi && pos?.mmsi && String(pos.mmsi) !== String(v.mmsi)) return {error: "sai MMSI tren ban do"};
+    // Giữ bảng tàu gần nhất có MMSI khớp; bảng của tàu khác bị bỏ qua.
+    const panelMatched = Boolean(pos?.panelText) && panelMatchesMmsi(pos.panelText, v.mmsi);
+    if (panelMatched) {
+      panelRepeats = pos.panelText === panel ? panelRepeats + 1 : 1;
+      panel = pos.panelText;
+    }
 
     if (pos?.shipid === v.shipid && Number.isFinite(pos.lat) && Number.isFinite(pos.lon) &&
         Math.abs(pos.lat) <= 90 && Math.abs(pos.lon) <= 180) {
@@ -462,12 +527,16 @@ async function stablePosition(tabId, v, wantType = false) {
         stable = {lat: Math.round(pos.lat * 1e4) / 1e4, lon: Math.round(pos.lon * 1e4) / 1e4,
           position_read_at: new Date().toISOString(),
           ais_age_seconds_at_read: parsePublicAge(pos.ageLabel ?? prev.ageLabel)};
-        if (!wantType) return stable;
-        // Tọa độ đã ổn định; chỉ chờ thêm một lúc ngắn cho bảng tàu hiện nhãn loại tàu.
-        const vesselType = parsePanelVesselType(pos.panelText, v.mmsi);
-        if (vesselType) return {...stable, vessel_type: vesselType};
-        typeWaitUntil ||= Date.now() + TYPE_PANEL_WAIT_MS;
-        if (Date.now() >= typeWaitUntil) return stable;
+        // Tọa độ đã ổn định; chờ thêm một lúc ngắn cho bảng tàu đúng MMSI hiện đủ.
+        // Phần hành trình hiện SAU phần đầu (đo thật 21/12: THUAN TRUNG 16 mất cảng đi/ATD/cảng đến vì
+        // bảng thiếu hành trình vẫn "không đổi qua 3 lần đọc"). Bảng thật luôn có mục "Current voyage"
+        // (kể cả tàu cá), nên chỉ trả sớm khi đã có hành trình tới dòng ETA và không đổi qua 2 lần đọc;
+        // còn lại chờ theo panelWaitOver() rồi dùng bảng đọc được gần nhất.
+        const voyageDone = /\bCurrent voyage\b[\s\S]*\bETA\b/.test(pos.panelText || "");
+        if (panelMatched && /\bLatest AIS information\b/.test(pos.panelText) &&
+            panelRepeats >= 2 && voyageDone) return finish();
+        panelWaitUntil ||= Date.now() + PANEL_WAIT_MS;
+        if (panelWaitOver()) return finish();
       }
       prev = pos;
       error = "dau tau chua on dinh";
@@ -478,7 +547,7 @@ async function stablePosition(tabId, v, wantType = false) {
     const remaining = deadline - Date.now();
     if (remaining > 0) await sleep(Math.min(450, remaining));
   }
-  if (stable && !stopReason()) return stable;
+  if (stable && !stopReason()) return finish();
   return {error: stopReason() || (SOURCE_MISSING_ERRORS.has(error) ? error : "timeout: " + error)};
 }
 
@@ -493,19 +562,134 @@ function hasRealVesselName(name, mmsi) {
   return true;
 }
 
+// shipid hợp lệ là số nguyên dương (nhận cả chuỗi chỉ gồm chữ số), ngược lại null.
+function positiveShipid(value) {
+  const n = typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : value;
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
 function emptyRecord(v) {
-  return {mmsi: v.mmsi, name: v.name, shipid: v.shipid, status: "error",
+  return {mmsi: v.mmsi, name: v.name, shipid: positiveShipid(v.shipid), status: "error",
     ais_received_at: null, lat: null, lon: null,
     coordinate_source: "marinetraffic_map", speed_kn: null, course_deg: null,
     heading_deg: null, nav_status: null, draught_m: null, origin_port: null,
-    atd: null, destination_port: null, eta: null};
+    atd: null, destination_port: null, eta: null,
+    // Từ v2.6.0: trường công khai của bảng tàu (panel-fields.js).
+    imo: null, callsign: null, flag: null, origin_locode: null, destination_locode: null,
+    ais_source: null};
 }
+// Tóm tắt ngắn trường bảng tàu cho popup khi test 4 tàu (không có thì trả rỗng).
+function panelSummary(r) {
+  const parts = [r.speed_kn != null ? r.speed_kn + " kn" : null, r.nav_status,
+    r.origin_port || r.destination_port ? (r.origin_port || "?") + " → " + (r.destination_port || "?") : null,
+    r.eta ? "ETA " + r.eta : null].filter(Boolean);
+  const panelRead = r.imo || r.callsign || r.flag || r.ais_source;
+  return parts.length ? " · " + parts.join(" · ") : (panelRead ? " · bang tau: khong tach duoc truong" : " · chua doc duoc bang tau");
+}
+
+// ---------------------------------------------------- Tra shipid còn thiếu (tầng 2)
+// Lý do lỗi ASCII, ngắn, cùng kiểu các lỗi khác ("Có nhiều hồ sơ..." => "co nhieu ho so...").
+function asciiReason(text) {
+  const plain = String(text || "loi khong ro").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d").replace(/Đ/g, "D").replace(/[^\x20-\x7e]/g, " ")
+    .replace(/\s+/g, " ").trim().replace(/[.\s]+$/, "");
+  const lowered = /^[A-Z][a-z]/.test(plain) ? plain[0].toLowerCase() + plain.slice(1) : plain;
+  return compactError(lowered || "loi khong ro");
+}
+function shipidLookupKey(v) {
+  const mmsi = String(v?.mmsi ?? "").trim();
+  if (!/^\d{9}$/.test(mmsi) || !hasRealVesselName(v?.name, mmsi)) return null;
+  return mmsi + "|" + normalizedVesselName(v.name);
+}
+function loadShipidFailures() {
+  if (!shipidFailuresLoad) {
+    shipidFailuresLoad = storageGet("shipid_lookup_failed", "read shipid failures").then((d) => {
+      const saved = d?.shipid_lookup_failed;
+      if (!saved || typeof saved !== "object") return;
+      for (const [key, entry] of Object.entries(saved)) {
+        if (shipidLookupFailed.has(key) || !Number.isFinite(entry?.at) ||
+            Date.now() - entry.at >= SHIPID_LOOKUP_RETRY_MS) continue;
+        shipidLookupFailed.set(key, {at: entry.at, reason: asciiReason(entry.reason)});
+      }
+    }).catch(() => {});
+  }
+  return shipidFailuresLoad;
+}
+function saveShipidFailures() {
+  const now = Date.now();
+  for (const [key, entry] of shipidLookupFailed)
+    if (now - entry.at >= SHIPID_LOOKUP_RETRY_MS) shipidLookupFailed.delete(key);
+  const kept = [...shipidLookupFailed].slice(-MAX_SHIPID_FAILURES_SAVED);
+  return storageSet({shipid_lookup_failed: Object.fromEntries(kept)}, "save shipid failures");
+}
+// Lỗi tạm do tab/đang dừng thì không giữ 6 giờ.
+function transientLookupError(reason) {
+  return /da du \d+ tab|cho slot tab|da dung boi nguoi dung|dung do bi chan/i.test(reason);
+}
+// Trả {shipid} khi đúng một hồ sơ công khai khớp cả tên và MMSI, ngược lại {error}.
+async function resolveMissingShipid(v, lane) {
+  const key = shipidLookupKey(v);
+  if (!key) return {error: "chua co shipid"};
+  if (resolvedShipids.has(key)) return {shipid: resolvedShipids.get(key)};
+  await loadShipidFailures();
+  const failed = shipidLookupFailed.get(key);
+  if (failed && Date.now() - failed.at < SHIPID_LOOKUP_RETRY_MS)
+    return {error: "khong tra duoc shipid: " + failed.reason};
+  if (shipidLookupsInFlight.has(key)) return shipidLookupsInFlight.get(key);
+  if (stopReason()) return {error: stopReason()};
+  if (shipidLookupsThisCycle >= MAX_SHIPID_LOOKUPS_PER_CYCLE)
+    return {error: `khong tra duoc shipid: da tra du ${MAX_SHIPID_LOOKUPS_PER_CYCLE} tau trong luot nay`};
+  shipidLookupsThisCycle++;
+  const mmsi = key.slice(0, 9);
+  const job = (async () => {
+    let reason;
+    try {
+      const res = await lookupByNameAndMmsi(v.name.trim(), mmsi,
+        {lane, deadline: Date.now() + SHIPID_LOOKUP_BUDGET_MS});
+      const only = Array.isArray(res?.candidates) && res.candidates.length === 1 ? res.candidates[0] : null;
+      const shipid = positiveShipid(only?.shipid);
+      if (shipid && (only.mmsi == null || String(only.mmsi) === mmsi)) {
+        resolvedShipids.set(key, shipid);
+        if (shipidLookupFailed.delete(key)) await saveShipidFailures();
+        return {shipid};
+      }
+      reason = res?.error || (Array.isArray(res?.candidates) && res.candidates.length > 1
+        ? "nhieu ket qua" : only ? "shipid khong hop le" : "khong co ket qua");
+    } catch (error) {
+      reason = error?.message || error;
+    }
+    if (stopReason()) return {error: stopReason()};
+    reason = asciiReason(reason);
+    if (!transientLookupError(reason)) {
+      shipidLookupFailed.delete(key);
+      shipidLookupFailed.set(key, {at: Date.now(), reason});
+      await saveShipidFailures();
+    }
+    return {error: "khong tra duoc shipid: " + reason};
+  })();
+  shipidLookupsInFlight.set(key, job);
+  try {
+    return await job;
+  } finally {
+    shipidLookupsInFlight.delete(key);
+  }
+}
+
 async function crawlOne(v, lane = "scheduled") {
+  if (stopReason()) return {...emptyRecord(v), error: stopReason()};
+  let shipid = positiveShipid(v.shipid);
+  if (!shipid) {
+    // Tra trước khi mở tab bản đồ; tab tra cứu đóng xong mới mở tab bản đồ (mỗi tàu tối đa 1 tab).
+    const resolved = await resolveMissingShipid(v, lane);
+    if (!resolved.shipid) return {...emptyRecord(v), error: resolved.error || "chua co shipid"};
+    shipid = resolved.shipid;
+  }
+  v = {...v, shipid};
   const rec = emptyRecord(v);
   if (stopReason()) return {...rec, error: stopReason()};
-  if (!Number.isSafeInteger(v.shipid) || v.shipid <= 0) return {...rec, error: "chua co shipid"};
   const url = "https://www.marinetraffic.com/en/ais/home/zoom:17/shipid:" + v.shipid;
-  // Loại tàu gần như không đổi: chỉ đọc khi server báo tàu này chưa có nhãn.
+  // Bảng tàu công khai được đọc mỗi lượt (tốc độ, hướng, hành trình...). Loại tàu gần như
+  // không đổi: chỉ thêm khóa vessel_type khi server báo tàu này chưa có nhãn.
   const needType = Object.hasOwn(v, "vessel_type") && !v.vessel_type;
   const tabId = await openMapTab(url, lane);
   let pos;
@@ -552,6 +736,7 @@ async function runCycle(limit, selected, scheduledJob) {
   running = true;
   cancelRequested = false;
   blockDetected = false;
+  shipidLookupsThisCycle = 0;
   let heartbeat;
   try {
     scheduledActive = Boolean(scheduledJob);
@@ -698,8 +883,9 @@ async function runCycle(limit, selected, scheduledJob) {
       || (cancelRequested ? "cancelled" : blockDetected ? "blocked" : cleanupError ? "cleanup_error" : statusReason);
     setState({running: false, current_vessel: null, last_run_at: collected,
       total: vessels.length, done, ok, error: done - ok,
-      samples: limit === 4 ? filled.map(r => r.name + " · " +
-        (r.status === "ok" ? r.lat.toFixed(4) + ", " + r.lon.toFixed(4) : r.error)) : [],
+      samples: limit === 4 ? filled.map((r, i) => r.name + " · " +
+        (r.status === "ok" ? r.lat.toFixed(4) + ", " + r.lon.toFixed(4) + panelSummary(r) : r.error) +
+        (r.shipid && !positiveShipid(vessels[i].shipid) ? " · shipid moi " + r.shipid : "")) : [],
       blocked: blockDetected, cancelled: cancelRequested, delivered: sent,
       last_error: finalLastError, status_reason: finalStatusReason,
       recent_errors: recentErrors.slice()});

@@ -17,6 +17,8 @@ import time
 BASE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE))
 import app
+app.ENV_FILE = BASE / "tests" / "khong-co.env"  # khong doc .env that (WEBHOOK_URL, API_KEY)
+app.OPENWATERS_BASE_URL = "http://127.0.0.1:9"  # khong bao gio goi Open Waters that trong test
 
 def main():
     with TemporaryDirectory(prefix="trade-tracking-") as tmp:
@@ -46,6 +48,156 @@ def main():
     check_map_config_and_name_backfill()
     check_vessel_type()
     check_import_group()
+    check_panel_fields()
+    # Tầng 1 Open Waters (server giả trên loopback) + tầng 2; chạy cuối vì đổi DB_PATH/VESSELS_TXT.
+    import check_openwaters
+    check_openwaters.main()
+
+
+XIN_DAN_DONG = {
+    "mmsi": "413153000", "name": "XIN DAN DONG", "shipid": "123456", "status": "ok", "error": None,
+    "lat": 47.6, "lon": -122.4, "coordinate_source": "marinetraffic_map",
+    "speed_kn": 17.5, "course_deg": 268, "heading_deg": 268, "nav_status": "Underway using Engine",
+    "draught_m": 12, "origin_port": "Seattle", "origin_locode": "US SEA", "atd": "2026-12-13T05:54:00-08:00",
+    "destination_port": "Tianjin", "destination_locode": "CN TXG", "eta": "2026-12-31T13:00:00+08:00",
+    "imo": "9312597", "callsign": "BPBY", "flag": "China", "ais_source": "Roaming",
+    "vessel_type": "Container Ship", "panel_text": "XIN DAN DONG\nIMO 9312597 " + "x" * 4000,
+}
+PANEL_KEYS = ("imo", "callsign", "flag", "nav_status", "speed_kn", "course_deg", "heading_deg", "draught_m",
+              "origin_port", "origin_locode", "atd", "destination_port", "destination_locode", "eta", "ais_source")
+UI_PANEL_KEYS = ("imo", "callsign", "flag", "nav_status", "speed_kn", "course_deg", "heading_deg", "draught_m",
+                 "destination_port", "ais_source")
+# Từ 21/12/2026 server quy cờ về mã ISO và nav_status về chữ chuẩn.
+XIN_SAVED = {**XIN_DAN_DONG, "flag": "CN", "nav_status": "Underway Using Engine"}
+
+
+def check_panel_fields():
+    """Trường khung tàu MarineTraffic (extension 2.6.0): lưu đúng, giá trị rác thành null, bản ghi cũ giữ nguyên."""
+    assert app._panel_imo("9312597") == "9312597" and app._panel_imo(9312597) == "9312597"
+    for bad in ("9312598", "931259", "0000000", None, True, 9312597.0, "93125970"):
+        assert app._panel_imo(bad) is None, bad
+    assert app._panel_locode("USSEA") == "US SEA" and app._panel_locode("us sea") is None
+    assert app._panel_number(True, 0, 30) is None and app._panel_number(float("nan"), 0, 30) is None
+
+    with TemporaryDirectory(prefix="trade-tracking-panel-") as tmp:
+        app.DB_PATH = Path(tmp) / "test.db"
+        os.environ["INGEST_TOKEN"] = "test-only"
+        # DB kiểu cũ (chưa có cột imo/callsign/nhóm chỉnh tay) được nâng cấp khi connect().
+        old = sqlite3.connect(app.DB_PATH)
+        old.execute("CREATE TABLE vessels (mmsi TEXT PRIMARY KEY, name TEXT, flag TEXT, vessel_type TEXT, "
+                    "length_m REAL, width_m REAL, shipid TEXT, note TEXT, tracking INTEGER NOT NULL DEFAULT 1, "
+                    "updated_at TEXT)")
+        old.commit()
+        old.close()
+        conn = app.connect()
+        try:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(vessels)")}
+            assert {"imo", "callsign", "vessel_group_manual", "vessel_label_manual"} <= columns, columns
+            for mmsi, name in (("413153000", "XIN DAN DONG"), ("574200001", "TAU RAC"), ("574200002", "TAU CU")):
+                app.upsert_vessel(conn, {"mmsi": mmsi, "name": name, "shipid": "7" + mmsi[-6:], "tracking": True})
+            conn.commit()
+
+            garbage = {
+                "mmsi": "574200001", "name": "TAU RAC", "status": "ok", "lat": 10.1, "lon": 106.1,
+                "speed_kn": "17.5", "course_deg": 361, "heading_deg": 360, "nav_status": "x" * 200,
+                "draught_m": 99, "origin_port": ["Seattle"], "origin_locode": "Seattle",
+                "atd": "13 Dec 05:54", "destination_port": "", "destination_locode": 5, "eta": 12345,
+                "imo": "9312598", "callsign": "<b>BP</b>", "flag": "123", "ais_source": {"a": 1},
+                "panel_text": 42,
+            }
+            old_style = {
+                "mmsi": "574200002", "name": "TAU CU", "shipid": "7200002", "status": "ok", "error": None,
+                "ais_received_at": None, "lat": 11.2, "lon": 107.3, "coordinate_source": "marinetraffic_map",
+                "speed_kn": None, "course_deg": None, "heading_deg": None, "nav_status": None, "draught_m": None,
+                "origin_port": None, "atd": None, "destination_port": None, "eta": None,
+                "position_read_at": "2026-12-21T03:00:00+00:00",
+            }
+            at = "2026-12-21T03:00:00+00:00"
+            result = app.ingest_payload(conn, {"run_id": "run-panel-1", "collected_at": at,
+                                               "vessels": [{**XIN_DAN_DONG, "position_read_at": at}, garbage, old_style]})
+            assert (result["ok"], result["errors"], result["inserted"]) == (3, 0, 3), result
+
+            row = conn.execute("SELECT * FROM observations WHERE mmsi='413153000'").fetchone()
+            assert (row["speed_kn"], row["course_deg"], row["heading_deg"], row["draught_m"]) == (17.5, 268, 268, 12)
+            assert (row["nav_status"], row["origin_port"], row["destination_port"]) == (
+                "Underway Using Engine", "Seattle", "Tianjin")
+            assert (row["atd"], row["eta"]) == ("2026-12-13T05:54:00-08:00", "2026-12-31T13:00:00+08:00")
+            raw = json.loads(row["raw_json"])
+            assert (raw["origin_locode"], raw["destination_locode"], raw["ais_source"]) == ("US SEA", "CN TXG", "Roaming")
+            assert "panel_text" not in raw  # trường tạm bị bỏ, kể cả trong raw_payloads
+            assert "panel_text" not in conn.execute("SELECT payload_json FROM raw_payloads "
+                                                    "WHERE run_id='run-panel-1'").fetchone()[0]
+            ship = conn.execute("SELECT imo, callsign, flag FROM vessels WHERE mmsi='413153000'").fetchone()
+            assert tuple(ship) == ("9312597", "BPBY", "CN"), tuple(ship)
+
+            row = conn.execute("SELECT * FROM observations WHERE mmsi='574200001'").fetchone()
+            assert (row["status"], row["lat"], row["lon"]) == ("ok", 10.1, 106.1)
+            for key in ("speed_kn", "course_deg", "heading_deg", "nav_status", "draught_m",
+                        "origin_port", "atd", "destination_port", "eta"):
+                assert row[key] is None, (key, row[key])
+            raw = json.loads(row["raw_json"])
+            for key in ("origin_locode", "destination_locode", "ais_source", "imo", "callsign", "flag"):
+                assert raw[key] is None, (key, raw[key])
+            assert "panel_text" not in raw and raw["flag_raw"] == "123"
+            ship = conn.execute("SELECT imo, callsign, flag FROM vessels WHERE mmsi='574200001'").fetchone()
+            assert tuple(ship) == (None, None, None)
+
+            # Bản ghi kiểu cũ: raw_json giữ nguyên, các trường cũ vẫn null.
+            row = conn.execute("SELECT * FROM observations WHERE mmsi='574200002'").fetchone()
+            assert json.loads(row["raw_json"]) == old_style
+            assert row["speed_kn"] is None and row["eta"] is None
+
+            latest = {v["mmsi"]: v for v in app.latest_vessels(conn, True)}
+            xin = latest["413153000"]
+            assert {k: xin[k] for k in PANEL_KEYS} == {k: XIN_SAVED[k] for k in PANEL_KEYS}
+            assert "panel_text" not in xin and "raw_json" not in xin
+            assert all(latest["574200002"][k] is None for k in PANEL_KEYS)
+            assert all(latest["574200001"][k] is None for k in PANEL_KEYS)
+
+            # Lượt sau không đọc được thông tin tĩnh: giữ IMO/hô hiệu/cờ cũ; hành trình theo bản ghi mới nhất.
+            # Bản ghi lỗi mang IMO khác không được ghi đè.
+            at2 = "2026-12-21T04:00:00+00:00"
+            app.ingest_payload(conn, {"run_id": "run-panel-2", "collected_at": at2, "vessels": [
+                {"mmsi": "413153000", "name": "XIN DAN DONG", "status": "ok", "lat": 47.0, "lon": -125.0,
+                 "position_read_at": at2, "imo": None, "callsign": None, "flag": None, "speed_kn": 16.0},
+                {"mmsi": "574200002", "status": "error", "error": "khong co dau tau tren ban do",
+                 "imo": "9312597", "flag": "Panama"},
+            ]})
+            ship = conn.execute("SELECT imo, callsign, flag FROM vessels WHERE mmsi='413153000'").fetchone()
+            assert tuple(ship) == ("9312597", "BPBY", "CN")
+            ship = conn.execute("SELECT imo, flag FROM vessels WHERE mmsi='574200002'").fetchone()
+            assert tuple(ship) == (None, None)
+            latest = {v["mmsi"]: v for v in app.latest_vessels(conn, True)}
+            assert latest["413153000"]["speed_kn"] == 16.0 and latest["413153000"]["destination_port"] is None
+            assert latest["413153000"]["imo"] == "9312597"
+        finally:
+            conn.close()
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), app.Handler) as srv:
+            thread = Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_port}"
+                status, _ = _http_json(f"{base}/api/ingest", {
+                    "run_id": "run-panel-3", "collected_at": "2026-12-21T05:00:00+00:00",
+                    "source": app.CHROME_RUN_SOURCE,
+                    "vessels": [{**XIN_DAN_DONG, "position_read_at": "2026-12-21T05:00:00+00:00"}],
+                }, token="test-only")
+                assert status == 200
+                status, vessels = _http_json(f"{base}/api/vessels?all=1&view=ui")
+                assert status == 200
+                xin = next(v for v in vessels if v["mmsi"] == "413153000")
+                assert set(xin) == set(app.UI_VESSEL_FIELDS) and "panel_text" not in xin
+                assert {k: xin[k] for k in UI_PANEL_KEYS} == {k: XIN_SAVED[k] for k in UI_PANEL_KEYS}
+                assert xin["coordinate_source"] == "marinetraffic_map" and xin["ais_type"] is None
+                old_ui = next(v for v in vessels if v["mmsi"] == "574200002")
+                assert all(old_ui[k] is None for k in UI_PANEL_KEYS)
+                status, history = _http_json(f"{base}/api/vessels/413153000/history")
+                assert status == 200 and history and "panel_text" not in json.dumps(history)
+            finally:
+                srv.shutdown()
+                thread.join()
+    print("OK: panel fields (IMO/callsign/flag/voyage) stored, garbage nulled, old records unchanged, view=ui")
 
 
 def check_import_group():
@@ -617,6 +769,8 @@ def check_batch_v2414():
         "ais_position_epoch_ms", "position_read_at", "last_fetch_failed",
         "latest_attempt_status", "latest_attempt_error", "latest_attempt_at",
         "vessel_type", "vessel_group", "vessel_group_manual", "vessel_label_manual",
+        "imo", "callsign", "flag", "nav_status", "speed_kn", "course_deg", "heading_deg", "draught_m",
+        "destination_port", "ais_source", "coordinate_source", "ais_type",
     }
     with TemporaryDirectory(prefix="trade-tracking-v2414-") as tmp:
         app.DB_PATH = Path(tmp) / "test.db"
@@ -726,12 +880,17 @@ def check_batch_v2414():
                     time.sleep(0.1)
                     _http_json(f"{base}/api/jobs/lookup", {"query": "WAKE TEST"})
 
-                t0 = time.monotonic()
-                bg = Thread(target=_queue_later, daemon=True)
-                bg.start()
-                status, wake_body = _http_json(f"{base}/api/jobs/wait", {"timeout": 5.0}, token=token)
-                elapsed = time.monotonic() - t0
-                bg.join(timeout=5)
+                orig_tier1_enabled = app.TIER1_ENABLED
+                app.TIER1_ENABLED = False
+                try:
+                    t0 = time.monotonic()
+                    bg = Thread(target=_queue_later, daemon=True)
+                    bg.start()
+                    status, wake_body = _http_json(f"{base}/api/jobs/wait", {"timeout": 5.0}, token=token)
+                    elapsed = time.monotonic() - t0
+                    bg.join(timeout=5)
+                finally:
+                    app.TIER1_ENABLED = orig_tier1_enabled
                 assert status == 200
                 assert wake_body == {"wake": True}
                 assert set(wake_body.keys()) == {"wake"}

@@ -10,7 +10,9 @@ Cach dung:
     python app.py ingest <file.json> # nap mot file cu the
     python app.py init               # tao database + nap danh sach tau
 
-Server xep lich moi 60 phut; tien ich Chrome nhan viec va gui JSON ve server.
+Server xep lich moi 60 phut theo 2 tang: tang 1 server goi Open Waters AIS API (openwaters.py),
+tang 2 tien ich Chrome chi nhan tau tang 1 khong doc duoc va gui JSON ve server
+(serve --no-tier1: moi tau giao tien ich nhu truoc). POST /api/crawl/now {"limit": 4} chay thu ngay.
 Tep Chrome luu du phong duoc chuyen tu Downloads vao data/inbox/ de nap vao SQLite.
 Chong trung theo run_id va chi giu vi tri hop le moi nhat cho tung MMSI.
 Bao mat: server mac dinh chi nghe 127.0.0.1. POST /api/ingest: neu dat bien
@@ -40,11 +42,15 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import parse_qs, urlparse
 
+import api_v1
+import openwaters
+
 BASE = Path(__file__).resolve().parent
 DB_PATH = BASE / "data" / "vessels.db"
 INBOX = BASE / "data" / "inbox"
 VESSELS_FILE = BASE / "data" / "vessels.json"
 VESSELS_TXT = BASE / "data" / "danh-sach-tau.txt"
+ENV_FILE = BASE / ".env"  # test tro sang tep khong ton tai de khong doc khoa/webhook that
 IMPORT_BATCH_LIMIT = 1000
 PROGRESS_MAX_TOTAL = 10000
 CRAWL_INTERVAL_SECONDS = 60 * 60
@@ -56,12 +62,31 @@ UI_VESSEL_FIELDS = (
     "ais_position_epoch_ms", "position_read_at", "last_fetch_failed",
     "latest_attempt_status", "latest_attempt_error", "latest_attempt_at",
     "vessel_type", "vessel_group", "vessel_group_manual", "vessel_label_manual",
+    # Từ khung thông tin công khai của MarineTraffic (extension >= 2.6.0) hoặc Open Waters; thiếu thì null.
+    # flag = mã ISO alpha-2; coordinate_source "openwaters_api" = tầng 1, "marinetraffic_map" = tầng 2.
+    "imo", "callsign", "flag", "nav_status", "speed_kn", "course_deg", "heading_deg", "draught_m",
+    "destination_port", "ais_source", "coordinate_source", "ais_type",
 )
+# Trường chỉ lưu trong raw_json của observation (không có cột riêng).
+RAW_ONLY_PANEL_FIELDS = ("origin_locode", "destination_locode", "ais_source")
 
 WAKE_CONDITION = threading.Condition()
 WAKE_SEQ = 0
 SHUTDOWN_EVENT = threading.Event()
+LOG_LOCK = threading.Lock()
+LOOPBACK_IPS = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 ThreadingHTTPServer.daemon_threads = True
+
+
+def log_line(msg) -> None:
+    text = str(msg).rstrip("\r\n") + "\n"
+    with LOG_LOCK:
+        try:
+            sys.stdout.write(text)
+        except UnicodeEncodeError:
+            enc = getattr(sys.stdout, "encoding", None) or "ascii"
+            sys.stdout.write(text.encode(enc, errors="replace").decode(enc, errors="replace"))
+        sys.stdout.flush()
 
 
 def notify_jobs_changed() -> None:
@@ -95,7 +120,10 @@ CREATE TABLE IF NOT EXISTS vessels (
     tracking INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT,
     vessel_group_manual TEXT,
-    vessel_label_manual TEXT
+    vessel_label_manual TEXT,
+    imo TEXT,
+    callsign TEXT,
+    ais_type INTEGER
 );
 CREATE TABLE IF NOT EXISTS deleted_vessels (
     mmsi TEXT PRIMARY KEY,
@@ -147,12 +175,14 @@ def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
-    # DB tạo trước 20/12/2026 chưa có cột nhóm chỉnh tay.
+    # DB tạo trước 20/12/2026 chưa có cột nhóm chỉnh tay; trước 21/12/2026 chưa có imo/callsign.
     columns = {row[1] for row in conn.execute("PRAGMA table_info(vessels)")}
-    for column in ("vessel_group_manual", "vessel_label_manual"):
+    # ais_type (mã loại tàu ITU từ Open Waters) có từ 21/12/2026 tối.
+    for column, kind in (("vessel_group_manual", "TEXT"), ("vessel_label_manual", "TEXT"), ("imo", "TEXT"),
+                         ("callsign", "TEXT"), ("ais_type", "INTEGER")):
         if column not in columns:
             try:
-                conn.execute(f"ALTER TABLE vessels ADD COLUMN {column} TEXT")
+                conn.execute(f"ALTER TABLE vessels ADD COLUMN {column} {kind}")
             except sqlite3.OperationalError:
                 pass  # Kết nối khác vừa thêm cột này.
     return conn
@@ -191,12 +221,17 @@ def _parse_env_value(raw: str) -> str:
 
 
 def load_mapbox_token() -> str:
-    env_val = os.environ.get("MAPBOX_TOKEN")
+    return env_setting("MAPBOX_TOKEN")
+
+
+def env_setting(name: str) -> str:
+    """Doc cau hinh tu bien moi truong, neu trong thi tu tep .env (doc moi lan, khong can khoi dong lai)."""
+    env_val = os.environ.get(name)
     if env_val is not None:
         parsed = _parse_env_value(env_val)
         if parsed:
             return parsed
-    env_path = BASE / ".env"
+    env_path = ENV_FILE
     try:
         if env_path.is_file():
             for line in env_path.read_text(encoding="utf-8").splitlines():
@@ -208,7 +243,7 @@ def load_mapbox_token() -> str:
                 if "=" not in stripped:
                     continue
                 key, raw_val = stripped.split("=", 1)
-                if key.strip() == "MAPBOX_TOKEN":
+                if key.strip() == name:
                     return _parse_env_value(raw_val)
     except OSError:
         return ""
@@ -254,6 +289,105 @@ def clean_vessel_type(value):
     if re.search(r"\b(?:upgrade|unlock)\b", text, re.IGNORECASE):
         return None
     return text
+
+
+PANEL_SHORT_TEXT_MAX = 60
+LOCODE_RE = re.compile(r"([A-Z]{2}) ?([A-Z0-9]{3})")
+CALLSIGN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .-]{0,14}")
+
+
+def _panel_number(value, low, high):
+    if type(value) not in (int, float) or not math.isfinite(value) or not low <= value <= high:
+        return None
+    return value
+
+
+def _panel_text(value, limit=PANEL_SHORT_TEXT_MAX):
+    """Chuỗi ngắn một dòng; sai kiểu, rỗng hoặc dài quá giới hạn thì null."""
+    if not isinstance(value, str):
+        return None
+    text = " ".join(value.split())
+    if not text or len(text) > limit or not text.isprintable():
+        return None
+    return text
+
+
+def _panel_iso(value):
+    text = _panel_text(value, 40)
+    return text if text and timestamp(text) is not None else None
+
+
+def _panel_imo(value):
+    text = str(value).strip() if type(value) in (int, str) else ""
+    if not re.fullmatch(r"[1-9][0-9]{6}", text):
+        return None
+    check = sum(int(d) * w for d, w in zip(text[:6], range(7, 1, -1))) % 10
+    return text if check == int(text[6]) else None
+
+
+def _panel_callsign(value):
+    text = _panel_text(value, 15)
+    return text if text and CALLSIGN_RE.fullmatch(text) else None
+
+
+def _panel_flag(value):
+    """Cờ tàu quy về mã ISO 3166 alpha-2 ("Vietnam"/"VN" -> "VN"); không nhận ra thì null."""
+    return openwaters.canonical_flag(value)
+
+
+def _panel_nav_status(value):
+    """Mã AIS hoặc chữ MarineTraffic -> chữ chuẩn; "Class B" (loại thiết bị) -> null."""
+    return _panel_text(openwaters.canonical_nav_status(value))
+
+
+def _panel_ais_type(value):
+    return value if type(value) is int and 1 <= value <= 99 else None
+
+
+def _panel_locode(value):
+    match = LOCODE_RE.fullmatch(_panel_text(value, 6) or "")
+    return f"{match[1]} {match[2]}" if match else None
+
+
+PANEL_FIELD_CLEANERS = {
+    "speed_kn": lambda x: _panel_number(x, 0, 102.3),
+    "course_deg": lambda x: _panel_number(x, 0, 360),
+    "heading_deg": lambda x: _panel_number(x, 0, 359),
+    "draught_m": lambda x: _panel_number(x, 0, 30),
+    "nav_status": _panel_nav_status,
+    "origin_port": _panel_text,
+    "destination_port": _panel_text,
+    "atd": _panel_iso,
+    "eta": _panel_iso,
+    "imo": _panel_imo,
+    "callsign": _panel_callsign,
+    "flag": _panel_flag,
+    "origin_locode": _panel_locode,
+    "destination_locode": _panel_locode,
+    "ais_source": lambda x: _panel_text(x, 30),
+    "ais_type": _panel_ais_type,
+}
+# Trường tạm của extension 2.6.0 (chữ thô cả bảng tàu): server bỏ đi, không lưu.
+DROPPED_RECORD_FIELDS = ("panel_text",)
+
+
+def drop_temporary_fields(v):
+    if isinstance(v, dict) and any(key in v for key in DROPPED_RECORD_FIELDS):
+        return {key: value for key, value in v.items() if key not in DROPPED_RECORD_FIELDS}
+    return v
+
+
+def clean_panel_fields(v: dict) -> dict:
+    """Làm sạch trường đọc từ khung tàu MarineTraffic; sai kiểu/khoảng thì null, không bỏ bản ghi.
+
+    Chỉ đụng tới khóa có trong bản ghi để bản ghi kiểu cũ giữ nguyên như trước.
+    """
+    if not any(key in v for key in PANEL_FIELD_CLEANERS):
+        return v
+    cleaned = {**v, **{key: clean(v[key]) for key, clean in PANEL_FIELD_CLEANERS.items() if key in v}}
+    if cleaned.get("flag") is None and isinstance(v.get("flag"), str) and v["flag"].strip():
+        cleaned["flag_raw"] = _panel_text(v["flag"])  # cờ chưa nhận ra: giữ chữ gốc trong raw_json
+    return cleaned
 
 
 def vessel_group(label) -> str:
@@ -454,10 +588,32 @@ def ingest_payload(conn: sqlite3.Connection, payload: dict) -> dict:
         return save_run(conn, payload, run_id, collected_at, collected_stamp)
 
 
-def save_run(conn, payload, run_id, collected_at, collected_stamp):
-    vessels = payload.get("vessels", [])
+def observation_ais_epoch(rec):
+    """Ước lượng thời điểm AIS (epoch giây) của một bản ghi; không biết thì None.
+
+    Tiện ích: thời điểm đọc trừ tuổi AIS công khai. Open Waters: ais_received_at = `seen`.
+    """
+    estimated = estimate_ais_epoch(rec.get("ais_age_read_at"), rec.get("position_read_at"),
+                                   rec.get("ais_age_seconds_at_read"))
+    if estimated is None and rec.get("coordinate_source") == openwaters.COORDINATE_SOURCE:
+        estimated = timestamp(rec.get("ais_received_at"))
+    return estimated
+
+
+def position_rank(rec, collected_at):
+    """Mốc so sánh hai vị trí của cùng tàu (kể cả khác nguồn): thời điểm AIS, thiếu thì lúc đọc/lúc thu."""
+    stamp = observation_ais_epoch(rec)
+    if stamp is None:
+        stamp = timestamp(rec.get("position_read_at"))
+    return timestamp(collected_at) if stamp is None else stamp
+
+
+def save_run(conn, payload, run_id, collected_at, collected_stamp, close_position_jobs=True):
+    payload = {**payload, "vessels": [drop_temporary_fields(v) for v in payload.get("vessels", [])]}
+    vessels = payload["vessels"]
     ok = err = inserted = duplicates = 0
     deleted = {r["mmsi"] for r in conn.execute("SELECT mmsi FROM deleted_vessels")}
+    superseded_ok_mmsis = set()
 
     conn.execute(
         "INSERT OR REPLACE INTO raw_payloads (run_id, payload_json) VALUES (?, ?)",
@@ -470,10 +626,12 @@ def save_run(conn, payload, run_id, collected_at, collected_stamp):
         mmsi = str(v["mmsi"])
         if mmsi in deleted:
             continue
+        v = clean_panel_fields(v)
         existing_vessel = conn.execute("SELECT name, vessel_type FROM vessels WHERE mmsi = ?", (mmsi,)).fetchone()
         type_label = clean_vessel_type(v.get("vessel_type"))
         if not existing_vessel:
-            upsert_vessel(conn, {**v, "vessel_type": type_label, "type": None, "tracking": False})
+            # flag/imo/callsign chỉ ghi từ bản ghi ok (xem bên dưới).
+            upsert_vessel(conn, {**v, "vessel_type": type_label, "type": None, "tracking": False, "flag": None})
         elif not is_real_vessel_name(existing_vessel["name"], mmsi) and is_real_vessel_name(v.get("name"), mmsi):
             conn.execute(
                 "UPDATE vessels SET name = ?, updated_at = ? WHERE mmsi = ?",
@@ -488,20 +646,50 @@ def save_run(conn, payload, run_id, collected_at, collected_stamp):
         if status == "ok" and not valid_coordinates(v):
             v = {**v, "status": "error", "lat": None, "lon": None, "error": "Tọa độ không hợp lệ"}
             status = "error"
+        sid = ship_id(v.get("shipid"))
+        if sid and existing_vessel:
+            # Tiện ích tự tra shipid ở tầng 2: chỉ điền khi tàu chưa có, không thay shipid khác đã lưu.
+            conn.execute(
+                "UPDATE vessels SET shipid = ?, updated_at = ? WHERE mmsi = ? AND shipid IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM vessels o WHERE o.shipid = ? AND o.mmsi <> ?)",
+                (sid, now_iso(), mmsi, sid, mmsi),
+            )
+        if status == "ok":
+            static = {key: v.get(key) for key in ("imo", "callsign", "flag", "ais_type")}
+            if any(value is not None for value in static.values()):
+                conn.execute(
+                    "UPDATE vessels SET imo = COALESCE(:imo, imo), callsign = COALESCE(:callsign, callsign), "
+                    "flag = COALESCE(:flag, flag), ais_type = COALESCE(:ais_type, ais_type), "
+                    "updated_at = :updated_at WHERE mmsi = :mmsi",
+                    {**static, "updated_at": now_iso(), "mmsi": mmsi},
+                )
         ais_at = v.get("ais_received_at") or collected_at
         if status == "ok":
-            position_stamp = timestamp(v.get("position_read_at"))
-            position_stamp = collected_stamp if position_stamp is None else position_stamp
+            # So theo thời điểm AIS ước lượng (không theo lúc đọc) để tầng 1 và tầng 2 so được với nhau;
+            # bằng nhau thì giữ bản cũ.
+            position_stamp = position_rank(v, collected_at)
             previous = conn.execute(
                 "SELECT collected_at, raw_json FROM observations "
                 "WHERE mmsi = ? AND status = 'ok' AND lat IS NOT NULL AND lon IS NOT NULL "
                 "ORDER BY julianday(collected_at) DESC, id DESC LIMIT 1", (str(v["mmsi"]),),
             ).fetchone()
             if previous:
-                previous_stamp = timestamp(json.loads(previous["raw_json"] or "{}").get("position_read_at"))
-                if previous_stamp is None:
-                    previous_stamp = timestamp(previous["collected_at"])
-                if previous_stamp is not None and previous_stamp >= position_stamp:
+                previous_stamp = position_rank(json.loads(previous["raw_json"] or "{}"), previous["collected_at"])
+                if previous_stamp is not None and position_stamp is not None and previous_stamp >= position_stamp:
+                    if previous["collected_at"]:
+                        conn.execute(
+                            "DELETE FROM observations WHERE mmsi = ? AND status != 'ok' "
+                            "AND julianday(collected_at) >= julianday(?) "
+                            "AND julianday(collected_at) <= julianday(?)",
+                            (mmsi, previous["collected_at"], collected_at),
+                        )
+                    else:
+                        conn.execute(
+                            "DELETE FROM observations WHERE mmsi = ? AND status != 'ok' "
+                            "AND julianday(collected_at) <= julianday(?)",
+                            (mmsi, collected_at),
+                        )
+                    superseded_ok_mmsis.add(mmsi)
                     ok += 1
                     duplicates += 1
                     continue
@@ -550,12 +738,22 @@ def save_run(conn, payload, run_id, collected_at, collected_stamp):
                 )
         else:
             err += 1
-        conn.execute(
-            "UPDATE jobs SET status = ?, error = ?, result = ? WHERE kind = 'position' AND target = ? "
-            "AND status IN ('queued', 'running') AND requested_at <= ?",
-            ("done" if status == "ok" else "error", v.get("error"), json.dumps({"run_id": run_id}),
-             str(v["mmsi"]), collected_stamp + 1),
-        )
+        if close_position_jobs:
+            conn.execute(
+                "UPDATE jobs SET status = ?, error = ?, result = ? WHERE kind = 'position' AND target = ? "
+                "AND status IN ('queued', 'running') AND requested_at <= ?",
+                ("done" if status == "ok" else "error", v.get("error"), json.dumps({"run_id": run_id}),
+                 str(v["mmsi"]), collected_stamp + 1),
+            )
+
+    if close_position_jobs and superseded_ok_mmsis:
+        result_json = json.dumps({"run_id": run_id})
+        for mmsi in superseded_ok_mmsis:
+            conn.execute(
+                "UPDATE jobs SET status = 'done', error = NULL, result = ? WHERE kind = 'position' AND target = ? "
+                "AND status IN ('queued', 'running') AND requested_at <= ?",
+                (result_json, mmsi, collected_stamp + 1),
+            )
 
     conn.execute(
         """
@@ -663,6 +861,12 @@ def estimate_ais_epoch(ais_age_read_at, position_read_at, ais_age_seconds_at_rea
     return None
 
 
+LOOKUP_OPTIONAL_PANEL_FIELDS = (
+    "ais_type", "flag", "imo", "callsign", "speed_kn", "course_deg",
+    "heading_deg", "nav_status", "draught_m", "destination_port",
+)
+
+
 def normalize_lookup_candidate(candidate, sid, mmsi, name):
     item = {"mmsi": mmsi, "shipid": sid, "name": name}
     if valid_coordinates(candidate):
@@ -692,6 +896,11 @@ def normalize_lookup_candidate(candidate, sid, mmsi, name):
             ais_position_epoch_ms=None,
             position_error=clean_log_text(candidate.get("position_error"), 160) or None,
         )
+    for key in LOOKUP_OPTIONAL_PANEL_FIELDS:
+        if key in candidate:
+            item[key] = PANEL_FIELD_CLEANERS[key](candidate[key])
+    if "stale" in candidate and isinstance(candidate["stale"], bool):
+        item["stale"] = candidate["stale"]
     return item
 
 
@@ -725,12 +934,14 @@ def latest_vessels(conn: sqlite3.Connection, include_untracked=False) -> list[di
     for r in rows:
         d = dict(r)
         raw = json.loads(d.pop("raw_json") or "{}")
-        estimated = estimate_ais_epoch(
-            raw.get("ais_age_read_at"),
-            raw.get("position_read_at"),
-            raw.get("ais_age_seconds_at_read"),
-        )
+        estimated = observation_ais_epoch(raw)
         d["position_read_at"] = raw.get("position_read_at") or d["collected_at"]
+        for key in RAW_ONLY_PANEL_FIELDS:
+            d[key] = raw.get(key)
+        # Dữ liệu lưu trước 21/12/2026 có thể còn tên nước/"Class B": quy về một dạng khi đọc.
+        d["flag"] = openwaters.canonical_flag(d.get("flag"))
+        d["nav_status"] = _panel_nav_status(d.get("nav_status"))
+        d["ais_type"] = _panel_ais_type(d.get("ais_type"))
         d["ais_position_epoch_ms"] = round(estimated * 1000) if estimated is not None else None
         d["ais_age_hours"] = max(0, (time.time() - estimated) / 3600) if estimated is not None else None
         d["last_fetch_failed"] = bool(d["latest_attempt_status"] and d["latest_attempt_status"] != "ok")
@@ -740,6 +951,38 @@ def latest_vessels(conn: sqlite3.Connection, include_untracked=False) -> list[di
         d["vessel_label_manual"] = d.get("vessel_label_manual") if d["vessel_group_manual"] == "other" else None
         out.append(d)
     return out
+
+
+def history_row(row) -> dict:
+    """Một dòng lịch sử; bỏ panel_text tạm (bản ghi extension 2.6.0 cũ còn lưu) khỏi raw_json."""
+    d = dict(row)
+    if d.get("raw_json"):
+        try:
+            raw = json.loads(d["raw_json"])
+        except ValueError:
+            raw = None
+        if isinstance(raw, dict) and any(key in raw for key in DROPPED_RECORD_FIELDS):
+            d["raw_json"] = json.dumps(drop_temporary_fields(raw), ensure_ascii=False)
+    return d
+
+
+def fire_webhook(run_id) -> None:
+    """Gui su kien run.completed cho du an chinh neu .env co WEBHOOK_URL. Khong bao gio lam hong luot nap."""
+    try:
+        url = env_setting("WEBHOOK_URL")
+        if not url:
+            return
+        if not api_v1.valid_webhook_url(url):
+            print(f"{now_iso()} [Webhook] WEBHOOK_URL khong hop le (can http:// hoac https://), bo qua.", flush=True)
+            return
+        with closing(connect()) as c:
+            row = c.execute("SELECT * FROM collection_runs WHERE run_id = ?", (run_id,)).fetchone()
+            vessels = latest_vessels(c)
+        event = api_v1.build_webhook_event(api_v1.run_v1(row), vessels)
+        api_v1.send_webhook_async(url, env_setting("WEBHOOK_SECRET"), event,
+                                  log=lambda message: print(message, flush=True))
+    except Exception as exc:  # webhook la phu, khong duoc chan luong thu tau
+        print(f"{now_iso()} [Webhook] Khong tao duoc su kien cho {run_id}: {type(exc).__name__}", flush=True)
 
 
 def tracking_list(conn):
@@ -846,7 +1089,8 @@ def preview_import(conn, payload):
             if existing:
                 name = name or existing["name"]
                 sid = sid or existing["shipid"]
-            if not mmsi or not sid:
+            # Từ 21/12/2026 chỉ cần MMSI + tên: tầng 1 đọc theo MMSI, tầng 2 tự tra shipid khi cần.
+            if not mmsi or not (sid or name):
                 status, error = "lookup", "Cần chọn kết quả tra cứu MarineTraffic."
         entry = {"line": row.get("line", i), "mmsi": mmsi, "name": name,
                  "shipid": sid, "status": status, "error": error}
@@ -863,29 +1107,82 @@ def queue_job(conn, kind, target):
                         (kind, target)).fetchone()["id"]
 
 
-def queue_lookup(conn, name, mmsi):
+def lookup_target(name, mmsi):
     # Old jobs store a stripped search term. A leading newline marks a pair.
-    target = "\n" + json.dumps([name, mmsi], ensure_ascii=False) if name and mmsi else name or mmsi
-    return queue_job(conn, "lookup", target)
+    return "\n" + json.dumps([name, mmsi], ensure_ascii=False) if name and mmsi else name or mmsi
+
+
+def queue_lookup(conn, name, mmsi):
+    return queue_job(conn, "lookup", lookup_target(name, mmsi))
 
 
 def describe_job(row):
     job = dict(row)
-    if job["kind"] == "lookup" and job["target"].startswith("\n"):
-        name, mmsi = json.loads(job["target"])
-        job.update(target=name, name=name, mmsi=mmsi)
+    if job["kind"] == "lookup":
+        if job["target"].startswith("\n"):
+            name, mmsi = json.loads(job["target"])
+            job.update(target=name, name=name, mmsi=mmsi)
+        if job.get("status") == "done" or job.get("result") is not None:
+            raw_result = job.get("result")
+            parsed = raw_result
+            if isinstance(raw_result, str):
+                try:
+                    parsed = json.loads(raw_result)
+                except ValueError:
+                    parsed = None
+            if isinstance(parsed, list) and any(
+                isinstance(c, dict) and c.get("coordinate_source") == openwaters.COORDINATE_SOURCE
+                for c in parsed
+            ):
+                job["lookup_source"] = "openwaters"
+            else:
+                job["lookup_source"] = "marinetraffic"
+    elif job["kind"] == "scheduled" and job["target"].startswith("\n"):
+        subset = json.loads(job["target"])
+        job.update(target="tier2", mmsis=subset["mmsis"], tier1_run_id=subset.get("run_id"))
     return job
+
+
+def scheduled_subset(target):
+    """Tập MMSI của lượt định kỳ tầng 2; None = toàn bộ danh sách theo dõi (target "all")."""
+    if isinstance(target, str) and target.startswith("\n"):
+        return set(json.loads(target)["mmsis"])
+    return None
+
+
+def queue_tier2(conn, failed_mmsis, read_mmsis, run_id):
+    """Xếp lượt định kỳ cho tiện ích Chrome chỉ với tàu tầng 1 chưa đọc được.
+
+    Gộp với lượt tầng 2 còn chờ (chưa nhận) rồi bỏ các tàu tầng 1 vừa đọc được; không còn tàu
+    nào thì đóng lượt chờ đó. Lượt đang chạy giữ nguyên. Trả id lượt hoặc None.
+    """
+    queued = conn.execute("SELECT id, target FROM jobs WHERE kind='scheduled' AND status='queued' "
+                          "ORDER BY id LIMIT 1").fetchone()
+    wanted = set(failed_mmsis)
+    if queued:
+        previous = scheduled_subset(queued["target"])
+        if previous is None:
+            previous = {v["mmsi"] for v in tracking_list(conn)}
+        wanted |= previous - set(read_mmsis)
+    order = {v["mmsi"]: i for i, v in enumerate(tracking_list(conn))}
+    mmsis = sorted((m for m in wanted if m in order), key=order.get)
+    if not mmsis:
+        if queued:
+            conn.execute("UPDATE jobs SET status='done', result=? WHERE id=? AND status='queued'",
+                         (json.dumps({"tier1_run_id": run_id, "tier1_read_all": True}), queued["id"]))
+        return None
+    target = "\n" + json.dumps({"mmsis": mmsis, "run_id": run_id})
+    if queued:
+        conn.execute("UPDATE jobs SET target=?, requested_at=? WHERE id=?", (target, time.time(), queued["id"]))
+        return queued["id"]
+    return queue_job(conn, "scheduled", target)
 
 
 def normalized_vessel_name(name):
     return " ".join(unicodedata.normalize("NFKC", name).upper().split())
 
 
-def add_import(conn, payload):
-    if not conn.in_transaction:
-        conn.execute("BEGIN IMMEDIATE")
-    rows = preview_import(conn, payload)
-    raw_preview_id = payload.get("preview_job_id")
+def _load_preview_candidates(conn, raw_preview_id):
     preview_job_id = raw_preview_id if type(raw_preview_id) is int and 0 < raw_preview_id <= 2**63 - 1 else None
     preview_candidates = {}
     if preview_job_id is not None:
@@ -903,17 +1200,55 @@ def add_import(conn, payload):
                     if not isinstance(c, dict):
                         continue
                     c_mmsi = str(c.get("mmsi") or "").strip()
-                    c_sid = ship_id(c.get("shipid"))
-                    if not (re.fullmatch(r"[0-9]{9}", c_mmsi) and c_sid and valid_coordinates(c)):
+                    raw_sid = c.get("shipid")
+                    c_sid = ship_id(raw_sid)
+                    if raw_sid is not None and str(raw_sid).strip() != "" and c_sid is None:
+                        continue
+                    if not (re.fullmatch(r"[0-9]{9}", c_mmsi) and valid_coordinates(c)):
                         continue
                     c_name = str(c.get("name") or "").strip()[:120]
                     norm = normalize_lookup_candidate(c, c_sid, c_mmsi, c_name)
                     if valid_coordinates(norm):
-                        preview_candidates[(c_mmsi, str(c_sid))] = norm
-    saved, job_ids, seeded_mmsis = [], [], set()
+                        preview_candidates[(c_mmsi, str(c_sid) if c_sid else None)] = norm
+    return preview_job_id, preview_candidates
+
+
+def _match_preview_candidate(preview_candidates, row):
+    row_sid = str(row["shipid"]) if row.get("shipid") else None
+    candidate = preview_candidates.get((row["mmsi"], row_sid)) if row_sid else None
+    if candidate is None:
+        candidate = preview_candidates.get((row["mmsi"], None))
+    return candidate
+
+
+def add_import(conn, payload, *, tier1_lookups=None, tier1_lookup_reasons=None, tier1_crawl_result=None):
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    rows = preview_import(conn, payload)
+    preview_job_id, preview_candidates = _load_preview_candidates(conn, payload.get("preview_job_id"))
+    saved, job_ids, queued_job_ids, lookup_done_job_ids = [], [], [], []
+    seeded_mmsis, crawl_mmsis = set(), []
+    tier1_ok = tier1_lookup_count = tier1_fallback = 0
     for row in rows:
         if row["status"] == "lookup":
-            job_ids.append(queue_lookup(conn, row["name"], row["mmsi"]))
+            target = lookup_target(row["name"], row["mmsi"])
+            cands = (tier1_lookups or {}).get(target)
+            if cands:
+                now = time.time()
+                cur = conn.execute(
+                    "INSERT INTO jobs(kind, target, status, requested_at, claimed_at, result, error) "
+                    "VALUES('lookup', ?, 'done', ?, ?, ?, NULL)",
+                    (target, now, now, json.dumps(cands, ensure_ascii=False)),
+                )
+                jid = cur.lastrowid
+                lookup_done_job_ids.append(jid)
+                job_ids.append(jid)
+                tier1_lookup_count += 1
+            else:
+                jid = queue_lookup(conn, row["name"], row["mmsi"])
+                queued_job_ids.append(jid)
+                job_ids.append(jid)
+                tier1_fallback += 1
         if row["status"] != "ready":
             continue
         conn.execute("DELETE FROM deleted_vessels WHERE mmsi = ?", (row["mmsi"],))
@@ -922,56 +1257,197 @@ def add_import(conn, payload):
         if row.get("group"):
             set_vessel_group(conn, row["mmsi"], row["group"], row.get("label"))
         saved.append({"mmsi": row["mmsi"], "tracking": True})
-        candidate = preview_candidates.get((row["mmsi"], str(row["shipid"])))
+        row_sid = str(row["shipid"]) if row.get("shipid") else None
+        candidate = _match_preview_candidate(preview_candidates, row)
         if candidate is not None:
             run_id = f"preview-{preview_job_id}-{row['mmsi']}"
             collected_at = now_iso()
             collected_stamp = timestamp(collected_at)
             position_read_at = candidate.get("position_read_at")
+            coord_source = candidate.get("coordinate_source") or "marinetraffic_map"
+            vessel_obs = {
+                "mmsi": row["mmsi"],
+                "name": row["name"] or candidate.get("name"),
+                "shipid": row_sid,
+                "status": "ok",
+                "lat": candidate["lat"],
+                "lon": candidate["lon"],
+                "coordinate_source": coord_source,
+                "position_read_at": position_read_at,
+                "ais_age_seconds_at_read": candidate.get("ais_age_seconds_at_read"),
+                "ais_age_read_at": candidate.get("ais_age_read_at"),
+                "ais_received_at": position_read_at or collected_at,
+            }
+            if coord_source == openwaters.COORDINATE_SOURCE:
+                vessel_obs["ais_source"] = openwaters.AIS_SOURCE
+            for key in LOOKUP_OPTIONAL_PANEL_FIELDS:
+                if key in candidate and candidate[key] is not None:
+                    vessel_obs[key] = candidate[key]
             obs_payload = {
                 "run_id": run_id,
                 "collected_at": collected_at,
                 "source": "lookup_preview",
-                "vessels": [{
-                    "mmsi": row["mmsi"],
-                    "name": row["name"] or candidate.get("name"),
-                    "shipid": str(row["shipid"]),
-                    "status": "ok",
-                    "lat": candidate["lat"],
-                    "lon": candidate["lon"],
-                    "coordinate_source": candidate["coordinate_source"],
-                    "position_read_at": position_read_at,
-                    "ais_age_seconds_at_read": candidate.get("ais_age_seconds_at_read"),
-                    "ais_age_read_at": candidate.get("ais_age_read_at"),
-                    "ais_received_at": position_read_at or collected_at,
-                }],
+                "vessels": [vessel_obs],
             }
             if conn.execute("SELECT 1 FROM collection_runs WHERE run_id = ?", (run_id,)).fetchone() is None:
                 save_res = save_run(conn, obs_payload, run_id, collected_at, collected_stamp)
                 if save_res["inserted"] > 0:
                     seeded_mmsis.add(row["mmsi"])
         if payload.get("crawl") and row["mmsi"] not in seeded_mmsis:
-            job_ids.append(queue_job(conn, "position", row["mmsi"]))
-    return {"rows": rows, "saved": saved, "jobs": job_ids, "seeded": len(seeded_mmsis)}
+            crawl_mmsis.append(row["mmsi"])
+
+    if crawl_mmsis:
+        crawl_mmsi_set = set(crawl_mmsis)
+        tier1_ok_mmsis = set()
+        if tier1_crawl_result is not None:
+            records, summary = tier1_crawl_result
+            filtered_records = [r for r in (records or []) if str(r.get("mmsi") or "") in crawl_mmsi_set]
+            if filtered_records:
+                collected_at = now_iso()
+                run_id = f"ow-import-{collected_at[:10]}-{collected_at[11:19].replace(':', '')}-{time.time_ns() % 1_000_000_000:09d}"
+                save_run(
+                    conn,
+                    {
+                        "run_id": run_id,
+                        "collected_at": collected_at,
+                        "source": TIER1_SOURCE,
+                        "vessels": filtered_records,
+                    },
+                    run_id,
+                    collected_at,
+                    timestamp(collected_at),
+                    close_position_jobs=False,
+                )
+            tier1_ok_mmsis = {str(m) for m in (summary.get("ok") or [])}
+        for mmsi in crawl_mmsis:
+            if mmsi in tier1_ok_mmsis:
+                tier1_ok += 1
+            else:
+                jid = queue_job(conn, "position", mmsi)
+                queued_job_ids.append(jid)
+                job_ids.append(jid)
+                tier1_fallback += 1
+
+    return {
+        "rows": rows,
+        "saved": saved,
+        "jobs": job_ids,
+        "seeded": len(seeded_mmsis),
+        "tier1_ok": tier1_ok,
+        "tier1_lookups": tier1_lookup_count,
+        "tier1_fallback": tier1_fallback,
+        "tier2_jobs": len(queued_job_ids),
+    }
+
+
+TIER1_ENABLED = True  # serve --no-tier1 tắt: mọi tàu sang tiện ích Chrome như trước
+OPENWATERS_BASE_URL = openwaters.DEFAULT_BASE_URL  # test trỏ sang server giả trên loopback
+TIER1_SOURCE = "Open Waters AIS (tang 1)"
+TIER1_LOCK = threading.Lock()
+CRAWL_NOW_MAX = 1000
+
+
+def run_tier1(limit=None):
+    """Một lượt 2 tầng: đọc Open Waters cho `limit` tàu đầu (mặc định tất cả), lưu thành một run,
+    rồi xếp lượt định kỳ tầng 2 chỉ cho tàu chưa đọc được. Trả None nếu đang có lượt tầng 1 khác.
+
+    Không giữ giao dịch ghi SQLite trong lúc gọi mạng.
+    """
+    if not TIER1_LOCK.acquire(blocking=False):
+        return None
+    try:
+        with closing(connect()) as conn:
+            vessels = tracking_list(conn)
+        if limit is not None:
+            vessels = vessels[:limit]
+        if TIER1_ENABLED:
+            records, summary = openwaters.collect(vessels, base_url=OPENWATERS_BASE_URL)
+        else:
+            records, summary = [], {"ok": [], "stale": [], "missing": [], "errors": [], "tier2": list(vessels),
+                                    "rate_limited": False, "blocked": False, "requests": 0}
+        collected_at = now_iso()
+        run_id = None
+        with closing(connect()) as conn:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if records:
+                    run_id = f"ow-{collected_at[:10]}-{collected_at[11:19].replace(':', '')}-{time.time_ns() % 1000:03d}"
+                    save_run(conn, {"run_id": run_id, "collected_at": collected_at, "source": TIER1_SOURCE,
+                                    "vessels": records}, run_id, collected_at, timestamp(collected_at),
+                             close_position_jobs=False)
+                tier2 = [str(v["mmsi"]) for v in summary["tier2"]]
+                job_id = queue_tier2(conn, tier2, summary["ok"], run_id) if vessels else None
+        notify_jobs_changed()
+        result = {
+            "run_id": run_id,
+            "tier1_enabled": TIER1_ENABLED,
+            "vessels": len(vessels),
+            "tier1_ok": len(summary["ok"]),
+            "tier1_stale": len(summary["stale"]),
+            "tier1_missing": len(summary["missing"]),
+            "tier1_errors": len(summary["errors"]),
+            "tier1_rate_limited": summary["rate_limited"] or summary["blocked"],
+            "tier2_queued": [{"mmsi": str(v["mmsi"]), "name": v.get("name")} for v in summary["tier2"]],
+            "tier2_job_id": job_id,
+        }
+        line = (f"{now_iso()} [Tang 1] Open Waters {len(vessels)} tau | OK {result['tier1_ok']} | "
+                f"Cu hon 6h {result['tier1_stale']} | Khong co {result['tier1_missing']} | "
+                f"Loi {result['tier1_errors']} | Chuyen tang 2: {len(tier2)} tau")
+        if not TIER1_ENABLED:
+            line = f"{now_iso()} [Tang 1] DANG TAT (--no-tier1) | Chuyen tang 2: {len(tier2)} tau"
+        elif summary["blocked"]:
+            line += " | Dang cho Retry-After sau 429"
+        elif summary["rate_limited"]:
+            line += " | Gap 429, dung tang 1 luot nay"
+        log_line(line)
+        if run_id:
+            fire_webhook(run_id)
+        return result
+    finally:
+        TIER1_LOCK.release()
+
+
+def start_tier1_thread():
+    def work():
+        try:
+            run_tier1()
+        except Exception as exc:  # luồng nền không được làm sập server
+            print(now_iso(), "Loi luot tang 1:", type(exc).__name__, exc, flush=True)
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    return thread
 
 
 def restart_crawl_schedule(conn, queue_first=True):
-    """Dọn lượt định kỳ dở dang khi khởi động; queue_first=False thì không xếp lượt mới."""
+    """Dọn lượt định kỳ dở dang khi khởi động; queue_first=False thì không xếp lượt mới.
+
+    Bật tầng 1 thì lượt đầu chạy Open Waters ở luồng nền rồi mới xếp tầng 2 cho tàu còn thiếu.
+    """
     with conn:
         conn.execute("UPDATE jobs SET status='error', error=? WHERE kind='scheduled' AND status IN ('queued','running')",
                      ("Server đã khởi động lại trước khi lượt hoàn tất.",))
-        if queue_first:
+        if queue_first and not TIER1_ENABLED:
             queue_job(conn, "scheduled", "all")
     notify_jobs_changed()
+    if queue_first and TIER1_ENABLED:
+        start_tier1_thread()
 
 
 def run_crawl_schedule(stop, started_at):
     deadline = started_at + CRAWL_INTERVAL_SECONDS
     while not stop.wait(max(0, deadline - time.monotonic())):
         try:
-            with closing(connect()) as conn, conn:
-                queue_job(conn, "scheduled", "all")
-            notify_jobs_changed()
+            if TIER1_ENABLED:
+                try:
+                    if run_tier1() is None:
+                        print(now_iso(), "Bo qua luot tang 1: luot truoc chua xong.", flush=True)
+                except Exception as exc:
+                    # Không thử lại sau 5 giây như nhánh cũ để khỏi gọi Open Waters dồn dập; chờ lượt sau.
+                    print(now_iso(), "Loi luot tang 1:", type(exc).__name__, exc, flush=True)
+            else:
+                with closing(connect()) as conn, conn:
+                    queue_job(conn, "scheduled", "all")
+                notify_jobs_changed()
         except sqlite3.Error as exc:
             print(now_iso(), "Loi xep lich lay vi tri:", exc)
             if stop.wait(5):
@@ -1021,7 +1497,15 @@ def claim_jobs(conn, allow_scheduled=False, interrupted=None, priority_only=Fals
             vessel = conn.execute("SELECT mmsi,name,shipid,vessel_type FROM vessels WHERE mmsi=?", (row["target"],)).fetchone()
             job["vessel"] = dict(vessel)
         elif job["kind"] == "scheduled":
-            job.update(vessels=tracking_list(conn), claimed_at=now)
+            subset = scheduled_subset(row["target"])
+            vessels = tracking_list(conn)
+            if subset is not None:
+                vessels = [v for v in vessels if v["mmsi"] in subset]
+                if not vessels:  # các tàu trong lượt đã bị xóa/tắt theo dõi
+                    conn.execute("UPDATE jobs SET status='done', result=? WHERE id=?",
+                                 (json.dumps({"skipped": "khong con tau"}), row["id"]))
+                    continue
+            job.update(vessels=vessels, claimed_at=now)
         conn.execute("UPDATE jobs SET status='running',claimed_at=? WHERE id=?", (now, row["id"]))
         jobs.append(job)
     return jobs
@@ -1099,7 +1583,7 @@ load(); setInterval(load, 60000);
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # gon log
-        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+        log_line("%s - %s" % (self.address_string(), fmt % args))
 
     def log_request(self, code="-", size="-"):
         if str(code) == "200":
@@ -1128,8 +1612,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
+            if path == "/api/v1" or path.startswith("/api/v1/"):
+                self.handle_v1(url, path)
+                return
+            if self.client_address[0] not in LOOPBACK_IPS and path != "/health":
+                # Khi chay --host 0.0.0.0 cho du an chinh, may khac chi duoc dung /api/v1 (co khoa).
+                self.send_json({"error": "Chi duoc dung /api/v1 tu may khac"}, 403)
+                return
             if path == "/api/map-config":
-                if (self.client_address[0] not in ("127.0.0.1", "::1")
+                if (self.client_address[0] not in LOOPBACK_IPS
                         or not is_allowed_host(self.headers.get("Host"), self.server.server_address[1])):
                     self.send_json({"error": "Forbidden"}, 403)
                     return
@@ -1189,7 +1680,7 @@ class Handler(BaseHTTPRequestHandler):
                             "SELECT * FROM observations WHERE mmsi=? "
                             "ORDER BY ais_received_at DESC LIMIT 500", (mmsi,)
                         ).fetchall()
-                        self.send_json([dict(r) for r in rows])
+                        self.send_json([history_row(r) for r in rows])
                     else:
                         vessel = [v for v in latest_vessels(conn, True) if v["mmsi"] == mmsi]
                         self.send_json(vessel[0] if vessel else {"error": "not found"},
@@ -1208,6 +1699,29 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
                 return
 
+    def handle_v1(self, url, path):
+        try:
+            api_v1.check_api_key(self.headers, env_setting("API_KEY"))
+            qs = parse_qs(url.query)
+            parts = path.split("/")  # ['', 'api', 'v1', 'vessels', '<mmsi>']
+            with closing(connect()) as conn:
+                if path == "/api/v1/vessels":
+                    body = api_v1.vessels_response(latest_vessels(conn), (qs.get("group") or [None])[0])
+                elif path == "/api/v1/runs/latest":
+                    row = conn.execute("SELECT * FROM collection_runs "
+                                       "ORDER BY julianday(collected_at) DESC, rowid DESC LIMIT 1").fetchone()
+                    body = {"api_version": api_v1.API_VERSION, "run": api_v1.run_v1(row)}
+                elif len(parts) == 5 and parts[3] == "vessels" and parts[4].isdigit() and len(parts[4]) <= 15:
+                    found = [v for v in latest_vessels(conn, True) if v["mmsi"] == parts[4]]
+                    if not found:
+                        raise api_v1.ApiError(404, "Khong co tau nay")
+                    body = {"api_version": api_v1.API_VERSION, "vessel": api_v1.vessel_v1(found[0])}
+                else:
+                    raise api_v1.ApiError(404, "Khong co API nay")
+            self.send_json(body)
+        except api_v1.ApiError as exc:
+            self.send_json({"error": str(exc)}, exc.status)
+
     def do_POST(self):
         try:
             path = urlparse(self.path).path.rstrip("/") or "/"
@@ -1215,7 +1729,7 @@ class Handler(BaseHTTPRequestHandler):
             worker = path in ("/api/ingest", "/api/jobs/claim", "/api/jobs/finish", "/api/jobs/progress", "/api/jobs/wait")
             authenticated = worker and token and self.headers.get("X-Ingest-Token") == token
             if ((worker and token and not authenticated) or
-                    (self.client_address[0] not in ("127.0.0.1", "::1") and not authenticated)):
+                    (self.client_address[0] not in LOOPBACK_IPS and not authenticated)):
                 self.send_json({"error": "Không được phép gửi yêu cầu này"}, 403)
                 return
             try:
@@ -1283,16 +1797,25 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, AttributeError):
                 self.send_json({"error": "Du lieu gui len khong hop le."}, 400)
                 return
+            if path == "/api/crawl/now":
+                self.crawl_now(payload)
+                return
+            if path == "/api/jobs/lookup":
+                self.jobs_lookup(payload)
+                return
+            if path in ("/api/import", "/api/them-tau"):
+                self.handle_import(path, payload)
+                return
             conn = connect()
             try:
                 with conn:
                     result = self.post_json(conn, path, payload)
-                if (path in ("/api/jobs/lookup", "/api/jobs/position", "/api/jobs/finish", "/api/ingest")
-                        or (path in ("/api/import", "/api/them-tau") and result.get("jobs"))):
+                if path in ("/api/jobs/position", "/api/jobs/finish", "/api/ingest"):
                     notify_jobs_changed()
                 if path == "/api/ingest" and not result.get("duplicate_run"):
                     print(f"{now_iso()} [Thu thap] Da nap {result['vessels']} ban ghi | "
                           f"OK {result['ok']} | Loi {result['errors']}", flush=True)
+                    fire_webhook(result["run_id"])
                 self.send_json(result)
             except (ValueError, csv.Error) as exc:
                 self.send_json({"error": str(exc)}, 400)
@@ -1309,6 +1832,262 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": "Loi xu ly yeu cau."}, 500)
             except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
                 return
+
+    def crawl_now(self, payload):
+        """POST /api/crawl/now {"limit": N}: chạy ngay tầng 1 cho N tàu đầu rồi xếp tầng 2 cho tàu thiếu.
+
+        Chỉ từ máy này (loopback, Host/Origin local) vì việc này gọi API bên ngoài.
+        """
+        port = self.server.server_address[1]
+        origin = self.headers.get("Origin")
+        local_origins = {f"http://{host}:{port}" for host in ("127.0.0.1", "localhost", "[::1]")}
+        if (self.client_address[0] not in LOOPBACK_IPS
+                or not is_allowed_host(self.headers.get("Host"), port)
+                or (origin is not None and origin not in local_origins)):
+            self.send_json({"error": "Không được phép gửi yêu cầu này"}, 403)
+            return
+        limit = payload.get("limit")
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= CRAWL_NOW_MAX):
+            self.send_json({"error": f"limit phải là số nguyên từ 1 đến {CRAWL_NOW_MAX}"}, 400)
+            return
+        result = run_tier1(limit)
+        if result is None:
+            self.send_json({"error": "Đang có lượt tầng 1 khác, thử lại sau."}, 409)
+            return
+        self.send_json(result)
+
+    def jobs_lookup(self, payload):
+        """POST /api/jobs/lookup: tra cứu 2 tầng (tầng 1 Open Waters -> tầng 2 MarineTraffic).
+
+        Gọi mạng tầng 1 ngoài giao dịch SQLite để không giữ khóa DB.
+        """
+        try:
+            query = str(payload.get("query") or "").strip()
+            name = str(payload.get("name") or "").strip()
+            mmsi = str(payload.get("mmsi") or "").strip()
+            raw_tier = payload.get("tier")
+            tier = "auto" if raw_tier is None else raw_tier
+            if tier not in ("auto", "marinetraffic"):
+                raise ValueError("tier phải là 'auto' hoặc 'marinetraffic'.")
+            if query and (name or mmsi):
+                raise ValueError("Gửi từ khóa tìm kiếm hoặc tên và MMSI.")
+            if not (query or name or mmsi) or len(query) > 120 or len(name) > 120:
+                raise ValueError("Nhập tên tàu hoặc MMSI")
+            if mmsi and not re.fullmatch(r"[0-9]{9}", mmsi):
+                raise ValueError("MMSI phải gồm 9 chữ số.")
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, 400)
+            return
+        except (TypeError, AttributeError):
+            self.send_json({"error": "Du lieu gui len khong hop le."}, 400)
+            return
+
+        search_name = name or query
+        target_display = search_name or mmsi
+        raw_label = f"{target_display} ({mmsi})" if search_name and mmsi else target_display
+        label = clean_log_text(raw_label, 100) or "-"
+
+        if tier == "auto" and TIER1_ENABLED:
+            res = openwaters.search_vessels(
+                query=search_name or None,
+                mmsi=mmsi or None,
+                base_url=OPENWATERS_BASE_URL,
+            )
+            normalized = []
+            if res.get("ok") is True and res.get("candidates"):
+                for candidate in res["candidates"][:20]:
+                    if not isinstance(candidate, dict):
+                        continue
+                    c_mmsi = str(candidate.get("mmsi") or "").strip()
+                    if not re.fullmatch(r"[0-9]{9}", c_mmsi):
+                        continue
+                    c_sid = ship_id(candidate.get("shipid"))
+                    c_name = str(candidate.get("name") or "").strip()[:120]
+                    normalized.append(normalize_lookup_candidate(candidate, c_sid, c_mmsi, c_name))
+            if normalized:
+                target = lookup_target(search_name, mmsi)
+                now = time.time()
+                with closing(connect()) as conn:
+                    with conn:
+                        cur = conn.execute(
+                            "INSERT INTO jobs(kind, target, status, requested_at, claimed_at, result, error) "
+                            "VALUES('lookup', ?, 'done', ?, ?, ?, NULL)",
+                            (target, now, now, json.dumps(normalized, ensure_ascii=False)),
+                        )
+                        job_id = cur.lastrowid
+                log_line(f"{now_iso()} [Tim tau tang 1] {label} -> OK {len(normalized)} ket qua (Open Waters)")
+                self.send_json({
+                    "jobs": [job_id],
+                    "source": "openwaters",
+                    "tier": 1,
+                    "candidates": normalized,
+                    "fallback_available": True,
+                    "tier1_reason": None,
+                })
+                return
+            reason = clean_log_text(str(res.get("reason") or "not_found"), 64) or "not_found"
+            log_line(f"{now_iso()} [Tim tau tang 1] {label} -> {reason} -> chuyen tang 2 MarineTraffic")
+            with closing(connect()) as conn:
+                with conn:
+                    job_id = queue_lookup(conn, search_name, mmsi)
+            notify_jobs_changed()
+            self.send_json({
+                "jobs": [job_id],
+                "source": "marinetraffic",
+                "tier": 2,
+                "tier1_reason": res.get("reason"),
+                "tier1_error": res.get("error"),
+            })
+            return
+
+        with closing(connect()) as conn:
+            with conn:
+                job_id = queue_lookup(conn, search_name, mmsi)
+        notify_jobs_changed()
+        self.send_json({
+            "jobs": [job_id],
+            "source": "marinetraffic",
+            "tier": 2,
+            "tier1_reason": "manual" if tier == "marinetraffic" else "disabled",
+        })
+
+    def handle_import(self, path, payload):
+        """POST /api/import va /api/them-tau: them tau theo 2 tang (Open Waters -> MarineTraffic).
+
+        Goi mang tang 1 ngoai giao dich SQLite de khong giu khoa DB.
+        """
+        raw_tier = payload.get("tier")
+        tier = "auto" if raw_tier is None else raw_tier
+        if tier not in ("auto", "marinetraffic"):
+            self.send_json({"error": "tier phải là 'auto' hoặc 'marinetraffic'."}, 400)
+            return
+
+        if path == "/api/them-tau":
+            import_payload = {"rows": [payload]}
+            if "crawl" in payload:
+                import_payload["crawl"] = payload.get("crawl")
+            if "preview_job_id" in payload:
+                import_payload["preview_job_id"] = payload.get("preview_job_id")
+        else:
+            import_payload = payload
+
+        try:
+            with closing(connect()) as conn:
+                preview_rows = preview_import(conn, import_payload)
+                if path == "/api/them-tau" and preview_rows and preview_rows[0]["status"] == "invalid":
+                    raise ValueError(preview_rows[0]["error"])
+                preview_job_id, preview_candidates = _load_preview_candidates(conn, import_payload.get("preview_job_id"))
+                will_seed_mmsis = set()
+                if preview_job_id is not None and preview_candidates:
+                    for row in preview_rows:
+                        if row["status"] != "ready":
+                            continue
+                        if _match_preview_candidate(preview_candidates, row) is not None:
+                            run_id = f"preview-{preview_job_id}-{row['mmsi']}"
+                            if conn.execute("SELECT 1 FROM collection_runs WHERE run_id = ?", (run_id,)).fetchone() is None:
+                                will_seed_mmsis.add(row["mmsi"])
+        except (ValueError, csv.Error) as exc:
+            self.send_json({"error": str(exc)}, 400)
+            return
+        except (TypeError, AttributeError):
+            self.send_json({"error": "Du lieu gui len khong hop le."}, 400)
+            return
+
+        tier1_lookups = {}
+        tier1_lookup_reasons = {}
+        tier1_crawl_result = None
+        if tier == "auto" and TIER1_ENABLED:
+            seen_lookup_keys = set()
+            for row in preview_rows:
+                if row["status"] != "lookup":
+                    continue
+                name = row["name"]
+                mmsi = row["mmsi"]
+                key = lookup_target(name, mmsi)
+                if key in seen_lookup_keys:
+                    continue
+                seen_lookup_keys.add(key)
+                res = openwaters.search_vessels(
+                    query=name or None,
+                    mmsi=mmsi or None,
+                    base_url=OPENWATERS_BASE_URL,
+                )
+                normalized = []
+                if isinstance(res, dict) and res.get("ok") is True and res.get("candidates"):
+                    for candidate in res["candidates"][:20]:
+                        if not isinstance(candidate, dict):
+                            continue
+                        c_mmsi = str(candidate.get("mmsi") or "").strip()
+                        if not re.fullmatch(r"[0-9]{9}", c_mmsi):
+                            continue
+                        c_sid = ship_id(candidate.get("shipid"))
+                        c_name = str(candidate.get("name") or "").strip()[:120]
+                        normalized.append(normalize_lookup_candidate(candidate, c_sid, c_mmsi, c_name))
+                raw_label = f"{name} ({mmsi})" if name and mmsi else (name or mmsi)
+                label = clean_log_text(raw_label, 100) or "-"
+                if normalized:
+                    tier1_lookups[key] = normalized
+                    log_line(f"{now_iso()} [Them tau tang 1] Tim {label} -> OK {len(normalized)} ket qua (Open Waters)")
+                else:
+                    raw_reason = res.get("reason") if isinstance(res, dict) else None
+                    reason = clean_log_text(str(raw_reason or "not_found"), 64) or "not_found"
+                    tier1_lookup_reasons[key] = reason
+                    log_line(f"{now_iso()} [Them tau tang 1] Tim {label} -> {reason} -> chuyen tang 2 MarineTraffic")
+
+            if import_payload.get("crawl"):
+                tier1_crawl_targets = []
+                seen_crawl_mmsis = set()
+                for row in preview_rows:
+                    if row["status"] != "ready":
+                        continue
+                    mmsi = row["mmsi"]
+                    if mmsi in will_seed_mmsis or mmsi in seen_crawl_mmsis:
+                        continue
+                    seen_crawl_mmsis.add(mmsi)
+                    tier1_crawl_targets.append({
+                        "mmsi": mmsi,
+                        "name": row["name"],
+                        "shipid": row.get("shipid"),
+                    })
+                if tier1_crawl_targets:
+                    tier1_crawl_result = openwaters.collect(tier1_crawl_targets, base_url=OPENWATERS_BASE_URL)
+                    _records, summary = tier1_crawl_result
+                    line = (
+                        f"{now_iso()} [Them tau tang 1] Open Waters {len(tier1_crawl_targets)} tau | "
+                        f"OK {len(summary['ok'])} | Cu hon 6h {len(summary['stale'])} | "
+                        f"Khong co {len(summary['missing'])} | Loi {len(summary['errors'])} | "
+                        f"Chuyen tang 2: {len(summary['tier2'])} tau"
+                    )
+                    if summary.get("blocked"):
+                        line += " | Dang cho Retry-After sau 429"
+                    elif summary.get("rate_limited"):
+                        line += " | Gap 429, dung tang 1 luot nay"
+                    log_line(line)
+
+        try:
+            with closing(connect()) as conn:
+                with conn:
+                    result = add_import(
+                        conn,
+                        import_payload,
+                        tier1_lookups=tier1_lookups,
+                        tier1_lookup_reasons=tier1_lookup_reasons,
+                        tier1_crawl_result=tier1_crawl_result,
+                    )
+                    if path == "/api/them-tau":
+                        row = result["rows"][0]
+                        if row["status"] == "invalid":
+                            raise ValueError(row["error"])
+                        result = {"ok": True, "mmsi": row["mmsi"], **result}
+            if result.get("tier2_jobs"):
+                notify_jobs_changed()
+            self.send_json(result)
+        except (ValueError, csv.Error) as exc:
+            self.send_json({"error": str(exc)}, 400)
+        except (TypeError, AttributeError):
+            self.send_json({"error": "Du lieu gui len khong hop le."}, 400)
+        except LookupError as exc:
+            self.send_json({"error": str(exc)}, 404)
 
     def post_json(self, conn, path, payload):
         if path == "/api/ingest":
@@ -1349,17 +2128,6 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError(f"Tàu {mmsi} chưa có shipid được xác định")
                 ids.append(queue_job(conn, "position", str(mmsi)))
             return {"jobs": ids}
-        if path == "/api/jobs/lookup":
-            query = str(payload.get("query") or "").strip()
-            name = str(payload.get("name") or "").strip()
-            mmsi = str(payload.get("mmsi") or "").strip()
-            if query and (name or mmsi):
-                raise ValueError("Gửi từ khóa tìm kiếm hoặc tên và MMSI.")
-            if not (query or name or mmsi) or len(query) > 120 or len(name) > 120:
-                raise ValueError("Nhập tên tàu hoặc MMSI")
-            if mmsi and not re.fullmatch(r"[0-9]{9}", mmsi):
-                raise ValueError("MMSI phải gồm 9 chữ số.")
-            return {"jobs": [queue_lookup(conn, name or query, mmsi)]}
         if path == "/api/jobs/claim":
             return {"jobs": claim_jobs(conn, allow_scheduled=payload.get("scheduled") is True,
                                       interrupted=payload.get("interrupted"),
@@ -1414,6 +2182,8 @@ def main() -> int:
     p_serve.add_argument("--port", type=int, default=8765)
     p_serve.add_argument("--no-crawl-schedule", action="store_true",
                          help="Khong tu xep luot thu khi khoi dong va khong lap lai moi 60 phut")
+    p_serve.add_argument("--no-tier1", action="store_true",
+                         help="Khong goi Open Waters (tang 1); moi tau giao tien ich Chrome nhu truoc")
     p_serve.add_argument("--watch-minutes", type=int, default=60,
                          help="Tu chuyen tep Downloads va nap inbox moi N phut (0 = chi luc khoi dong)")
     p_serve.add_argument("--downloads-dir", type=Path, default=Path.home() / "Downloads",
@@ -1455,6 +2225,8 @@ def main() -> int:
     port = getattr(args, "port", 8765)
     watch_minutes = getattr(args, "watch_minutes", 60)
     crawl_schedule = not getattr(args, "no_crawl_schedule", False)
+    global TIER1_ENABLED
+    TIER1_ENABLED = not getattr(args, "no_tier1", False)
     downloads_dir = getattr(args, "downloads_dir", Path.home() / "Downloads")
     stop = threading.Event()
 
@@ -1463,6 +2235,8 @@ def main() -> int:
         with closing(connect()) as c:
             for r in ingest_inbox(c):
                 print(now_iso(), "ingest:", json.dumps(r, ensure_ascii=False))
+                if r.get("run_id") and not r.get("error"):
+                    fire_webhook(r["run_id"])
 
     def watch():
         while not stop.wait(watch_minutes * 60):
@@ -1491,6 +2265,11 @@ def main() -> int:
         for worker in workers:
             worker.start()
         print(f"Server local: http://{host}:{server.server_port} (Ctrl+C để dừng)")
+        print("API v1: " + ("bat (/api/v1/..., can X-API-Key)" if env_setting("API_KEY")
+                            else "chua co API_KEY trong .env, /api/v1 tra 503")
+              + " | Webhook: " + ("bat" if env_setting("WEBHOOK_URL") else "tat (chua dat WEBHOOK_URL)"))
+        print("Tang 1 Open Waters: " + ("bat (tien ich Chrome chi nhan tau tang 1 khong doc duoc)"
+                                         if TIER1_ENABLED else "TAT (--no-tier1), moi tau giao tien ich Chrome"))
         if crawl_schedule:
             print("Da xep luot dau khi khoi dong. Cac luot tiep theo moi 60 phut.")
         else:

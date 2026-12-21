@@ -55,7 +55,14 @@ const ctx=vm.createContext({
   chrome, console, clearTimeout, setTimeout, clearInterval, setInterval, AbortSignal, fetch:localFetch,
   importScripts:(...scripts)=>scripts.forEach(f=>vm.runInContext(source(f),ctx)),
 });
-vm.runInContext(source("background.js"),ctx);
+// Bản phát lại không có chữ bảng tàu nên mỗi tàu chờ hết PANEL_WAIT_MS (5 s từ v2.6.2).
+// Bài này chỉ kiểm tọa độ và luồng nạp; thời gian chờ bảng đã có test riêng trong cycle.test.cjs.
+const bg = source("background.js");
+assert(bg.includes("const PANEL_WAIT_MS = 5000;"));
+// Từ v2.6.4 tàu chưa thấy bảng chờ tới hạn chung MAP_MARKER_TIMEOUT_MS, nên cũng rút hạn này cho bản phát lại.
+assert(bg.includes("const MAP_MARKER_TIMEOUT_MS = 15000;"));
+vm.runInContext(bg.replace("const PANEL_WAIT_MS = 5000;", "const PANEL_WAIT_MS = 1000;")
+  .replace("const MAP_MARKER_TIMEOUT_MS = 15000;", "const MAP_MARKER_TIMEOUT_MS = 3000;"),ctx);
 async function check(){
   const {vessels} = await (await fetch(base+"/api/danh-sach")).json();
   const backup = JSON.parse(vm.runInContext("JSON.stringify(FALLBACK_VESSELS)",ctx));

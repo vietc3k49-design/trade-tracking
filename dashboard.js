@@ -187,12 +187,15 @@ function vesselGroup(vessel) {
   return Object.hasOwn(GROUP_LABELS, vessel?.vessel_group) ? vessel.vessel_group : "other";
 }
 
-// Nhãn người dùng tự nhập (chỉ cho Others) đứng trước; nhãn gốc MarineTraffic luôn còn.
+// Nhãn người dùng tự nhập (chỉ cho Others) đứng trước; nhãn gốc MarineTraffic/AIS luôn còn.
 function vesselTypeText(vessel) {
   const manual = vessel?.vessel_group_manual ? " (chỉnh tay)" : "";
-  const source = vessel?.vessel_type || "chưa có nhãn";
+  const itu = aisTypeLabel(vessel?.ais_type);
+  const mt = vessel?.vessel_type;
+  const source = mt || (itu ? `AIS: ${itu}` : "chưa có nhãn");
   const own = vessel?.vessel_label_manual;
-  return `${GROUP_LABELS[vesselGroup(vessel)]}${manual} · ${own ? `${own} · MT: ${source}` : source}`;
+  const ownSource = mt ? `MT: ${mt}` : (itu ? `AIS: ${itu}` : "chưa có nhãn");
+  return `${GROUP_LABELS[vesselGroup(vessel)]}${manual} · ${own ? `${own} · ${ownSource}` : source}`;
 }
 
 const EDIT_GROUPS = [["barge", "Sà lan"], ["bulk", "Tàu rời"], ["container", "Container"], ["other", "Others"]];
@@ -310,6 +313,64 @@ function formatDateTime(iso) {
   if (!iso) return null;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? dateTime.format(new Date(ms)) : null;
+}
+
+// Cờ lưu mã ISO 2 chữ (VN); tên nước hiện bằng tiếng Việt của trình duyệt. Dữ liệu cũ còn tên chữ thì giữ nguyên.
+const regionNames = typeof Intl.DisplayNames === "function" ? new Intl.DisplayNames(["vi"], {type: "region"}) : null;
+
+function flagText(flag) {
+  if (typeof flag !== "string") return null;
+  const raw = flag.trim();
+  if (!raw) return null;
+  const code = String(flag || "").trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(code) || !regionNames) return raw;
+  try {
+    const name = regionNames.of(code);
+    return name && name !== code ? `${name} (${code})` : code;
+  } catch {
+    return raw;
+  }
+}
+
+// Nguồn vị trí: tầng 1 Open Waters API, tầng 2 tiện ích đọc bản đồ MarineTraffic.
+const POSITION_SOURCES = {openwaters_api: "Tầng 1 · Open Waters", marinetraffic_map: "Tầng 2 · MarineTraffic"};
+
+function positionSourceText(source) {
+  return source ? POSITION_SOURCES[source] || source : null;
+}
+
+// Mã loại tàu ITU (AIS) từ Open Waters: chỉ dùng khi tàu chưa có nhãn MarineTraffic.
+function aisTypeLabel(code) {
+  if (!Number.isInteger(code)) return null;
+  const exact = {30: "Fishing", 31: "Towing", 32: "Towing", 33: "Dredging", 34: "Diving", 35: "Military",
+    36: "Sailing", 37: "Pleasure Craft", 50: "Pilot", 51: "Search and Rescue", 52: "Tug", 53: "Port Tender",
+    54: "Anti-pollution", 55: "Law Enforcement", 58: "Medical Transport"};
+  if (exact[code]) return exact[code];
+  const ranges = [[20, "Wing in Ground"], [40, "High Speed Craft"], [60, "Passenger"], [70, "Cargo"], [80, "Tanker"], [90, "Other Type"]];
+  const hit = ranges.find(([start]) => code >= start && code <= start + 9);
+  return hit ? hit[1] : null;
+}
+
+function voyageFacts(vessel) {
+  const num = (value, unit, digits = 1) => Number.isFinite(value) ? `${Number(value.toFixed(digits))}${unit}` : null;
+  const direction = [num(vessel.course_deg, "°", 0), num(vessel.heading_deg, "°", 0)];
+  const ituType = vessel.vessel_type ? null : aisTypeLabel(vessel.ais_type);
+  const facts = [
+    ["IMO", vessel.imo],
+    ["Hô hiệu", vessel.callsign],
+    ["Cờ", flagText(vessel.flag)],
+    ["Loại AIS", ituType ? `${ituType} (mã ${vessel.ais_type})` : null],
+    ["Trạng thái", vessel.nav_status],
+    ["Tốc độ", num(vessel.speed_kn, " kn")],
+    ["Hướng đi / mũi", direction.some(Boolean) ? direction.map(x => x ?? "-").join(" / ") : null],
+    ["Mớn nước", num(vessel.draught_m, " m")],
+    ["Cảng đến", vessel.destination_port],
+    ["Nguồn vị trí", positionSourceText(vessel.coordinate_source)],
+  ].filter(([, value]) => value !== null && value !== undefined && value !== "");
+  if (!facts.length) return null;
+  const list = node("dl", "selection-facts small-text");
+  for (const [label, value] of facts) list.append(node("dt", "muted", label), node("dd", "", String(value)));
+  return list;
 }
 
 function ageNode(vessel) {
@@ -674,6 +735,26 @@ function bindMapInteractions() {
       );
     }
   });
+
+  const cursorBox = $("cursor-coordinates");
+  const cursorLatEl = $("cursor-lat");
+  const cursorLonEl = $("cursor-lon");
+  if (cursorBox && cursorLatEl && cursorLonEl) {
+    cursorBox.hidden = false;
+    map.on("mousemove", event => {
+      if (!event?.lngLat) return;
+      const wrapped = typeof event.lngLat.wrap === "function" ? event.lngLat.wrap() : event.lngLat;
+      if (!Number.isFinite(wrapped?.lat) || !Number.isFinite(wrapped?.lng)) return;
+      const lat = wrapped.lat.toFixed(5);
+      const lon = wrapped.lng.toFixed(5);
+      if (cursorLatEl.textContent !== lat) cursorLatEl.textContent = lat;
+      if (cursorLonEl.textContent !== lon) cursorLonEl.textContent = lon;
+    });
+    map.getCanvasContainer().addEventListener("mouseleave", () => {
+      cursorLatEl.textContent = "—";
+      cursorLonEl.textContent = "—";
+    });
+  }
 }
 
 async function initMap() {
@@ -837,13 +918,58 @@ async function requestPosition(mmsis) {
   } catch (error) { setMessage(error.message, true); }
 }
 
-async function lookup(criteria) {
+const TIER1_REASONS = {
+  empty: "chưa có dữ liệu",
+  stale: "dữ liệu cũ >6 giờ",
+  timeout: "quá thời gian",
+  rate_limited: "tạm giới hạn tốc độ",
+  blocked: "tạm giới hạn tốc độ",
+  error: "lỗi API",
+  manual: "chọn tìm thủ công",
+  disabled: "tầng 1 đang tắt",
+};
+
+function tier1ReasonText(reason) {
+  return reason ? TIER1_REASONS[reason] || String(reason) : null;
+}
+
+function criteriaFromJob(job) {
+  const mmsi = job?.mmsi ? String(job.mmsi).trim() : "";
+  const target = job?.target ? String(job.target).trim() : "";
+  if (mmsi && target && target !== mmsi) return {name: target, mmsi};
+  return {query: mmsi || target};
+}
+
+function criteriaFromCandidate(candidate) {
+  const mmsi = candidate?.mmsi ? String(candidate.mmsi).trim() : "";
+  const name = candidate?.name ? String(candidate.name).trim() : "";
+  if (mmsi && name && name !== mmsi) return {name, mmsi};
+  return {query: mmsi || name};
+}
+
+async function lookup(criteria, tier = "auto") {
   try {
-    const res = await api("/api/jobs/lookup", criteria);
-    wakeExtension();
+    const payload = {...criteria, tier};
+    const res = await api("/api/jobs/lookup", payload);
     const jobId = res?.jobs?.[0] ?? res?.job?.id ?? res?.id ?? null;
     if (jobId != null) state.pendingLookupJobId = jobId;
-    setMessage("Đã gửi yêu cầu tìm tàu.");
+    if (res?.source === "openwaters") {
+      const count = Array.isArray(res.candidates) ? res.candidates.length : 0;
+      setMessage(`Tìm thấy ${count} tàu từ Open Waters (tầng 1).`);
+    } else if (res?.source === "marinetraffic") {
+      wakeExtension();
+      const reasonText = tier1ReasonText(res.tier1_reason);
+      if (res.tier1_reason === "manual") {
+        setMessage(`Đã gửi yêu cầu tìm trên MarineTraffic (tầng 2 · ${reasonText}).`);
+      } else if (reasonText) {
+        setMessage(`Open Waters (tầng 1) ${reasonText} — đã chuyển sang MarineTraffic (tầng 2).`);
+      } else {
+        setMessage("Đã gửi yêu cầu tìm tàu trên MarineTraffic (tầng 2).");
+      }
+    } else {
+      wakeExtension();
+      setMessage("Đã gửi yêu cầu tìm tàu.");
+    }
     setTab("jobs");
     await refresh();
   } catch (error) { setMessage(error.message, true); }
@@ -870,6 +996,8 @@ function renderPreviewSelection(el, candidate) {
     if (candidate.position_error) parts.push(node("div", "selection-error", candidate.position_error));
   }
   parts.push(ageNode(candidate));
+  const sourceText = positionSourceText(candidate.coordinate_source);
+  if (sourceText) parts.push(node("div", "muted small-text", `Nguồn vị trí: ${sourceText}`));
   const readAt = formatDateTime(candidate.position_read_at);
   if (readAt) parts.push(node("div", "muted small-text", `Đọc lúc ${readAt}`));
   parts.push(node("div", "selection-detail muted small-text", "Lưu vào danh sách sẽ tự động bật theo dõi ở lượt thu thập kế tiếp."));
@@ -879,8 +1007,13 @@ function renderPreviewSelection(el, candidate) {
       openImport(candidate);
       try { await preview(); } catch (error) { setImportMessage(error.message, true); }
     }, "primary small"),
-    button("Đóng", clearPreviewCandidate, "small"),
   );
+  if (candidate.coordinate_source === "openwaters_api") {
+    actions.append(
+      button("Tìm trên MarineTraffic", () => lookup(criteriaFromCandidate(candidate), "marinetraffic"), "small"),
+    );
+  }
+  actions.append(button("Đóng", clearPreviewCandidate, "small"));
   parts.push(actions);
   el.replaceChildren(...parts);
 }
@@ -916,6 +1049,8 @@ function renderSelection() {
     renderSelection();
   }, "small btn-danger-outline"));
   const parts = [title, id, node("p", "selection-detail small-text", `Loại tàu: ${vesselTypeText(vessel)}`), labelEditor(vessel)];
+  const facts = voyageFacts(vessel);
+  if (facts) parts.push(facts);
   if (failed) {
     const errorBox = node("div", "selection-error");
     errorBox.append(node("strong", "", "Lỗi thu thập (hệ thống)"));
@@ -974,10 +1109,13 @@ function renderJobs(panel) {
   for (const job of state.jobs) {
     const card = node("article", "job");
     const header = node("div", "row");
-    const target = job.kind === "scheduled" ? "Toàn bộ danh sách theo dõi" :
+    const target = job.kind === "scheduled" ? (Array.isArray(job.mmsis)
+      ? `Tầng 2: ${job.mmsis.length} tàu Open Waters không đọc được` : "Toàn bộ danh sách theo dõi") :
       job.mmsi ? `${job.target} · ${job.mmsi}` : job.target;
     const kind = job.kind === "scheduled" ? "Lượt định kỳ mỗi giờ" :
-      job.kind === "lookup" ? "Tra cứu MarineTraffic" : "Lấy vị trí";
+      job.kind === "lookup"
+        ? (job.lookup_source === "openwaters" ? "Tìm tàu · Open Waters (tầng 1)" : "Tìm tàu · MarineTraffic (tầng 2)")
+        : "Lấy vị trí";
     header.append(node("strong", "", target),
       node("span", "muted small-text", jobLabel[job.status]));
     card.append(header, node("span", "muted small-text", kind));
@@ -985,7 +1123,7 @@ function renderJobs(panel) {
     if (job.kind === "position" && job.status === "done") card.append(button("Xem vị trí", () => selectVessel(job.target)));
     if (job.kind === "lookup" && job.status === "done") {
       for (const candidate of job.result || []) {
-        const label = `${candidate.name || "Tàu"} · ${candidate.mmsi || `shipid ${candidate.shipid}`}`;
+        const label = `${candidate.name || "Tàu"} · ${candidate.mmsi || (candidate.shipid ? `shipid ${candidate.shipid}` : "chưa có MMSI")}`;
         const item = button("", () => previewLookupCandidate({...candidate, preview_job_id: job.id}, true), "small job-candidate");
         item.append(node("div", "", label));
         const coords = position(candidate);
@@ -998,8 +1136,13 @@ function renderJobs(panel) {
         } else {
           item.append(node("div", "candidate-meta", "Chưa có tọa độ xem trước"));
         }
+        const sourceText = positionSourceText(candidate.coordinate_source);
+        if (sourceText) item.append(node("div", "candidate-meta", sourceText));
         card.append(item);
       }
+    }
+    if (job.kind === "lookup" && job.lookup_source === "openwaters") {
+      card.append(button("Tìm trên MarineTraffic", () => lookup(criteriaFromJob(job), "marinetraffic"), "small"));
     }
     panel.append(card);
   }
@@ -1095,11 +1238,13 @@ async function refresh() {
 
 function addImportRow(vessel = {}) {
   if ($("import-fields").children.length >= 1000) return;
+  const src = vessel && typeof vessel === "object" ? vessel : {};
   const row = node("div", "fields");
   for (const [key, label] of [["mmsi", "MMSI"], ["name", "Tên tàu"], ["shipid", "Shipid hoặc link MarineTraffic"]]) {
     const input = node("input");
     input.name = key;
-    input.value = vessel[key] || "";
+    const raw = src[key];
+    input.value = raw === null || raw === undefined ? "" : String(raw).trim();
     input.setAttribute("aria-label", label);
     if (key === "mmsi") input.inputMode = "numeric";
     row.append(input);
@@ -1134,9 +1279,14 @@ function invalidatePreview() {
 }
 
 function openImport(vessel) {
+  const src = vessel && typeof vessel === "object" ? {
+    mmsi: vessel.mmsi == null ? "" : String(vessel.mmsi).trim(),
+    name: vessel.name == null ? "" : String(vessel.name).trim(),
+    shipid: vessel.shipid == null ? "" : String(vessel.shipid).trim(),
+  } : {};
   state.importPreviewJobId = (vessel && position(vessel) && Number.isInteger(Number(vessel.preview_job_id)) && Number(vessel.preview_job_id) > 0) ? Number(vessel.preview_job_id) : null;
   $("import-fields").replaceChildren();
-  addImportRow(vessel);
+  addImportRow(src);
   addImportRow();
   $("import-csv").value = "";
   $("import-file").value = "";
@@ -1182,16 +1332,32 @@ async function saveImport(crawl) {
     const payload = {...importData(), crawl};
     if (state.importPreviewJobId != null) payload.preview_job_id = state.importPreviewJobId;
     const res = await api("/api/import", payload);
-    const {saved, jobs} = res;
+    const {saved, jobs = []} = res;
+    const tier1Ok = Number(res.tier1_ok) || 0;
+    const tier1Lookups = Number(res.tier1_lookups) || 0;
+    const tier1Fallback = Number(res.tier1_fallback) || 0;
+    const hasTier1 = tier1Ok > 0 || tier1Lookups > 0 || tier1Fallback > 0;
+    const tier2Jobs = typeof res.tier2_jobs === "number" ? res.tier2_jobs : jobs.length;
     const seededNote = res.seeded > 0 ? " Đã dùng luôn tọa độ xem trước (không cần cào lại)." : "";
     if (seededNote) setImportMessage(seededNote.trim());
-    if ((res.jobs?.length || 0) > 0) wakeExtension();
+    if (tier2Jobs > 0) wakeExtension();
     $("import-dialog").close();
     state.importPreviewJobId = null;
     state.previewCandidate = null;
     clearPreviewPin();
-    setTab(jobs.length ? "jobs" : "all");
-    setMessage(`Đã lưu ${saved.length} tàu.${seededNote}${jobs.length ? ` ${jobs.length} yêu cầu gửi tới Chrome.` : ""}`);
+    setTab(tier2Jobs > 0 || tier1Lookups > 0 ? "jobs" : "all");
+    let statusMsg = `Đã lưu ${saved.length} tàu.${seededNote}`;
+    if (hasTier1) {
+      const tier1Parts = [];
+      if (tier1Ok > 0) tier1Parts.push(`${tier1Ok} cập nhật vị trí`);
+      if (tier1Lookups > 0) tier1Parts.push(`${tier1Lookups} tra cứu`);
+      if (tier1Fallback > 0) tier1Parts.push(`${tier1Fallback} chuyển sang Tier 2`);
+      statusMsg += ` Tier 1 Open Waters: ${tier1Parts.join(", ")}.`;
+      if (tier2Jobs > 0) statusMsg += ` Tier 2 MarineTraffic: ${tier2Jobs} yêu cầu gửi tới Chrome.`;
+    } else if (jobs.length) {
+      statusMsg += ` ${jobs.length} yêu cầu gửi tới Chrome.`;
+    }
+    setMessage(statusMsg);
     await refresh();
   } catch (error) { setImportMessage(error.message, true); }
 }

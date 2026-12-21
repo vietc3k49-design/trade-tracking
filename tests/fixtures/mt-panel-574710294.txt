@@ -1,0 +1,45 @@
+P1 LUOI 82 B12 75
+Unspecified Vessel
+MMSI 574710294
+Vietnam
+Latest AIS information
+AIS Terrestrial 2d 10h 26mins ago
+Navigational status
+Class B
+Load status
+Upgrade to unlock
+Draught
+-
+Speed
+6 kn
+Wind
+-
+Heading | Course
+- | 334 °
+Lat/Long
+Upgrade to unlock
+Vessel LT
+19 Dec ‘26 06:19 (UTC+7)
+Current voyage
+Hon La
+VN HLP
+ATD
+11 Jan ‘26 06:26 (UTC+7)
+Unknown
+Rep. ETA
+-
+Calc. ETA
+Upgrade to unlock
+Past Track
+Route Forecast
+AVAILABLE WITH UPGRADE
+Get full picture on this vessel
+Activity
+Port calls
+Characteristics
+Risk & Compliance
+Performance
+Ownership
+Explore plans
+Add to fleet
+View vessel details

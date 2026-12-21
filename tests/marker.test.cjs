@@ -73,3 +73,10 @@ test("AIS age uses the selected vessel’s public label and stays null without o
  assert.equal(run({body:"Latest AIS information\nAIS Terrestrial 6mins ago"}).ageLabel,null);
  assert.equal(run().ageLabel,null);
 });
+test("panel text is whitespace-collapsed per line, capped at 3000 chars, and Roaming age is read",()=>{
+ const long=PANEL.replace('Liberia','  Liberia   \n\n  ')+'\n'+'Past Track Route Forecast '.repeat(200);
+ const r=run({hosts:[shadowHost(long)],wantPanel:true});
+ assert.ok(r.panelText.startsWith("EN MAY\nBulk Carrier\nIMO 9789829\nMMSI 636017372\nCall Sign D5KO9\nLiberia\nLatest AIS information"));
+ assert.equal(r.panelText.length,3000);
+ assert.equal(run({body:"MMSI 574710294\nLatest AIS information\nAIS Roaming 2h 31mins ago"}).ageLabel,"2h 31mins ago");
+});

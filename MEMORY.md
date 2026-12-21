@@ -2,6 +2,38 @@
 
 Cập nhật ngày 21/12/2026 theo giờ Việt Nam. Thư mục làm việc là `C:\trade-tracking`.
 
+## Tích hợp pipeline tàu 2 tầng (Open Waters → MarineTraffic `2.6.4`) + API v1 + sửa lỗi — tối 21/12/2026
+
+- **Nguồn gộp**: từ [trade-tracking.rar](trade-tracking.rar) (bản `H:\trade-tracking` nhánh `feature/vessel-type-groups`), giải nén tạm ngoài workspace (bỏ qua `.git`, `.env`, `config.json`, `data/vessels.db`). Không chạm `chrome-extension-may-bay/` hay `preview-aircraft/` (tạm gác Flightradar24 theo yêu cầu).
+- **Thành phần mới & nâng cấp trong `C:\trade-tracking`**:
+  - Backend: [openwaters.py](openwaters.py) (tầng 1 ẩn danh, lô 10 MMSI, timeout 1 s, keep-alive, ≤20 req/phút, xử lý `429` + `Retry-After`, đọc được khi `seen` ≤ 6 h), [api_v1.py](api_v1.py) & [docs/API-V1.md](docs/API-V1.md) (`/api/v1/vessels`, `/api/v1/vessels/{mmsi}`, `/api/v1/runs/latest`, `voyage` chỉ giữ phần giao 2 nguồn, webhook `run.completed` ký HMAC-SHA256), [app.py](app.py) (`run_tier1`, `queue_tier2`, `--no-tier1`, `POST /api/crawl/now`, cột `vessels.ais_type`, chuẩn hóa cờ ISO-2 & `nav_status`).
+  - Tiện ích tàu [chrome-extension-tau/](chrome-extension-tau/) lên **`2.6.4`**: thêm `panel-fields.js`, tự tra `shipid` (MMSI + tên, tối đa 10/lượt, cache lỗi 6 h), bỏ `panel_text`, chờ bảng tàu (`PANEL_WAIT_MS = 5000`, `MARKER_PROBE_TIMEOUT_MS = 4000`, chưa thấy bảng thì chờ tới 15 s). Không BOM, giữ nguyên hằng số tương thích `tests/replay.cjs`.
+  - Giao diện & kiểm thử: cập nhật `dashboard.js`, `ui.html`, `tests/check_local.py`, `tests/cycle.test.cjs`, `tests/marker.test.cjs`, `tests/replay.cjs`; thêm `tests/check_openwaters.py`, `tests/check_api_v1.py`, `tests/panel-fields.test.cjs`, `tests/fixtures/mt-panel-*.txt`.
+- **Các bản sửa bổ sung khi tích hợp**:
+  - `app.py` (`save_run()`): khi tầng 2 trả `ok` cùng/cũ hơn giờ AIS trước đó, giữ nguyên tọa độ & mốc thời gian cũ, xóa các dòng lỗi `status != 'ok'` bị thay thế trong cửa sổ `[previous.collected_at, collected_at]` để `last_fetch_failed = False` / `latest_attempt_status = "ok"`, và **vẫn đóng job `position`** (`status = 'done'`). Đã thêm test hồi quy `check_tier2_same_timestamp_clears_failure()` trong `tests/check_openwaters.py`.
+  - `app.py`: thêm `LOG_LOCK` + `log_line()` ghi `sys.stdout` có khóa/flush cho `Handler.log_message` và log `[Tang 1]` (hết dính dòng).
+  - `app.py`: thêm `::ffff:127.0.0.1` vào `LOOPBACK_IPS`.
+  - `dashboard.js`: sửa `flagText()` chuẩn hóa chữ hoa trước khi kiểm tra ISO-2; sửa `vesselTypeText()` không gắn nhầm tiền tố `MT:` khi chỉ có `ais_type` từ ITU.
+- **Đã xác minh (offline, loopback tạm, SQLite tạm)**:
+  - `node --test tests/cycle.test.cjs tests/marker.test.cjs tests/panel-fields.test.cjs`: **80/80 pass** (`15,92s`).
+  - `python -B tests/check_local.py`: **PASS** (`32,56s`, gồm `replay.cjs`, `check_openwaters.py` và test hồi quy mới).
+  - `python -B tests/check_api_v1.py`: **PASS** (`1,91s`).
+  - Review (`review-low`): **PASS** (2 ghi chú nhỏ không chặn: 3 dòng `print(..., flush=True)` ngoài `LOG_LOCK` ở `app.py:1295,1649,1699`; `flagText()` gọi lại `trim().toUpperCase()`).
+  - 0 byte UTF-8 BOM trên mọi tệp sửa/mới; `chrome-extension-may-bay/` và `preview-aircraft/` nguyên vẹn; không có token/secret trong diff.
+- **Đã xác minh thật trên Chrome `Profile 1` (`2.6.4`) + server `8770` (`PID 27040`, `--no-crawl-schedule`) lúc `18:49 21/12/2026`**:
+  - Đã chép đủ 11/11 tệp `chrome-extension-tau` **`2.6.4`** sang `C:\Users\viet cong\Downloads\chrome-extension-tau (6)\chrome-extension-tau` và người dùng đã bấm **Tải lại** trên Chrome.
+  - Gọi `POST /api/crawl/now {"limit":4}` → tầng 1 `ow-2026-12-21-184906-200` (`OK 0 | Cũ hơn 6h 1 | Không có 3 | Lỗi 0`) → tầng 2 `job #107` (`run-2026-12-21-184917-452`): **4/4 OK, 0 lỗi trong 11 giây (`18:49:06` → `18:49:17`)**.
+  - Log `[Tang 1]` và log HTTP tách dòng sạch. Cả 4 tàu đều `last_fetch_failed: False`, `latest_attempt_status: ok`, đọc đủ trường bảng tàu công khai (`P1 LUOI 82`: `VN`, `6.0 kn`, `334°`; `RAP GHE 38`: `VN`, `4.4 kn`, `166°`; `THUAN TRUNG 16`: `VN`, `XVNT4`, `Underway`, `5.1 kn`, `352°`, đích `Van Phong`; `VINASHINE 666`: `VN`, `XVXS2`, `Underway Using Engine`, `5.4 kn`, `161°`, mớn `4.7 m`, `ais_type: 70` từ tầng 1).
+  - Đã sửa bổ sung `log_line()` tránh `UnicodeEncodeError` khi console Windows không phải UTF-8.
+  - **Tìm tàu & Thêm tàu 2 tầng (tối `21/12/2026`, `~19:33`)**:
+    - `openwaters.py`: thêm `Client.search()` & `search_vessels()` (`?mmsi=` hoặc `?q=` URL-encoded, không bao giờ gộp `mmsi`+`q`, không gửi `imo`, slot chờ nhanh `max_wait=0.5s`, trả `reason`: `empty`/`stale`/`timeout`/`rate_limited`/`blocked`/`error`).
+    - `app.py`: `POST /api/jobs/lookup` (`Handler.jobs_lookup`) và `POST /api/import` / `POST /api/them-tau` (`Handler.handle_import` + `add_import`) đều gọi tầng 1 Open Waters **ngoài khóa SQLite** trước; trúng dữ liệu mới (≤ 6h) thì lưu `status='done'` (lookup) / `ow-import-...` (crawl vị trí) và **không đánh thức Chrome**; thiếu/cũ/lỗi/`429`/chọn tay `tier="marinetraffic"` mới chuyển tầng 2 MarineTraffic (`notify_jobs_changed()` chỉ bắn khi `tier2_jobs > 0`). Cho phép seed ứng viên Open Waters có `shipid=None` qua `preview_job_id`. `describe_job()` thêm `lookup_source`.
+    - `ui.html` & `dashboard.js`: thêm ô tọa độ con trỏ chuột (5 chữ số) ở góc phải dưới (trên `.legend`); đổi nút `#lookup` thành **Tìm tàu** kèm nút dự phòng **Tìm trên MarineTraffic** ở kết quả tầng 1 và panel xem trước; `saveImport()` chỉ `wakeExtension()` khi `tier2_jobs > 0`, tự chuyển sang tab `Yêu cầu` khi `tier2Jobs > 0 || tier1Lookups > 0`.
+    - Kiểm thử offline: `node --test tests/cycle.test.cjs tests/marker.test.cjs tests/panel-fields.test.cjs` **80/80 PASS** (`16,20s`), `python -B tests/check_local.py` **PASS** (`36,47s`, gồm `check_two_tier_lookup_and_import()` bao phủ đủ a–g và sửa `check_batch_v2414` giữ ngưỡng `< 1,0s`), `python -B tests/check_api_v1.py` **PASS** (`1,99s`), review `W5-REV` phát hiện `setTab` (đã sửa ngay).
+- **Còn mở**:
+  - Tiến trình `8770` người dùng đang chạy (`PID 22544`) cần khởi động lại để nạp bản `app.py` / `openwaters.py` mới (và F5 trình duyệt để nạp `dashboard.js` mới); chưa kiểm chứng thật 2 tầng cho tìm tàu / thêm tàu trên `8770` sau khi restart.
+  - Chưa đặt `API_KEY` (và `WEBHOOK_URL`/`WEBHOOK_SECRET` nếu dùng) trong `.env`; chưa commit các thay đổi mới; giấy phép thương mại Open Waters chưa chốt.
+
 ## Đồng bộ mã tàu và máy bay lên GitHub — 21/12/2026
 
 - Cùng dùng nhánh `main` của `vietc3k49-design/trade-tracking`. Repo ở chế độ công khai tại thời điểm đồng bộ. Phạm vi gồm tiện ích tàu `2.5.3`, tiện ích máy bay `1.4.1`, dashboard và server máy bay ở `preview-aircraft/`, cùng mã kiểm thử.
