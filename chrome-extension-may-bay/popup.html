@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8">
+<style>body{font-family:system-ui,sans-serif;width:300px;padding:12px}
+button{display:block;width:100%;margin:6px 0;padding:8px;cursor:pointer}
+#state{white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow-y:auto;font-size:13px;background:#f4f4f4;padding:8px;border-radius:6px}
+input[type=text]{width:100%;box-sizing:border-box;padding:6px;margin:4px 0}
+label{font-size:13px}</style></head>
+<body>
+<h3>Theo dõi máy bay (fallback)</h3>
+<label>Test 1 máy — nhập callsign (VJC507) hoặc registration (VN-A633):</label>
+<input type="text" id="testInput" placeholder="VJC507 hoặc VN-A633">
+<button id="testOne">Test máy này ngay</button>
+<button id="runNow">Chạy ngay: hỏi server máy mất dấu</button>
+<button id="stop">Dừng chu kỳ đang chạy</button>
+<div id="state">Đang đọc trạng thái…</div>
+<details><summary>Thiết lập</summary>
+<label>Server local:</label>
+<input type="text" id="serverUrl" placeholder="http://127.0.0.1:8772">
+<label style="display:block;margin:8px 0">
+<input type="checkbox" id="enabled"> Tự poll server mỗi 30 giây</label>
+<button id="save">Lưu thiết lập</button>
+</details>
+<script src="popup.js"></script>
+</body></html>

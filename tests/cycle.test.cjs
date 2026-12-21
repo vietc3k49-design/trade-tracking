@@ -79,7 +79,8 @@ function fixture(o={}) {
    setTimeout:(f,ms)=>setTimeout(f,(o.firstLoad||o.onGet)&&ms===30000?1000:ms>4000?50:1),
    setInterval:f=>{const id=++nextInterval;intervals.set(id,f);return id;},clearInterval:id=>intervals.delete(id),
    importScripts:(...names)=>names.forEach(n=>vm.runInContext(src(n),ctx))});
- vm.runInContext(src("background.js").replace("SCRIPT_TIMEOUT_MS = 10000","SCRIPT_TIMEOUT_MS = 50"),ctx);
+ vm.runInContext(src("background.js").replace("SCRIPT_TIMEOUT_MS = 10000","SCRIPT_TIMEOUT_MS = 50")
+   .replace("MAP_MARKER_TIMEOUT_MS = 15000","MAP_MARKER_TIMEOUT_MS = 150"),ctx);
  st.run=async limit=>{await ctx.runCycle(limit);assert.equal(onUpdated.listeners.size+onRemoved.listeners.size,0);assert.equal(st.active.size,0);assert.equal(intervals.size,0);assert.equal(st.storage.state.running,false);return st.payload.vessels};
  st.stop=()=>onMessage.emit({type:"stop"},null,()=>{});
  st.status=()=>new Promise(resolve=>onMessage.emit({type:"status"},null,resolve));

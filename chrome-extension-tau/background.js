@@ -22,6 +22,8 @@ const SOURCE_MISSING_ERRORS = new Set([
 const MAX_PARALLEL = 3;
 const LOAD_TIMEOUT_MS = 30000;
 const SCRIPT_TIMEOUT_MS = 10000;
+// Dấu tàu trên bản đồ có thể hiện trễ sau khi trang tải xong (gồm cả 3 giây chờ nhãn loại tàu).
+const MAP_MARKER_TIMEOUT_MS = 15000;
 const POPUP_STORAGE_TIMEOUT_MS = 1500;
 const DOWNLOAD_TIMEOUT_MS = 10000;
 const MAX_RECENT_ERRORS = 5;
@@ -438,7 +440,7 @@ function stopReason() {
 
 async function stablePosition(tabId, v, wantType = false) {
   // Một hạn chung kể cả khi executeScript bị treo hoặc dấu tàu xuất hiện trễ.
-  const deadline = Date.now() + SCRIPT_TIMEOUT_MS;
+  const deadline = Date.now() + MAP_MARKER_TIMEOUT_MS;
   let prev = null, error = "dau tau chua on dinh";
   let stable = null, typeWaitUntil = 0;
   while (Date.now() < deadline && !stopReason()) {
@@ -1084,7 +1086,7 @@ async function pollLocalJobs() {
 }
 
 async function sendResult(payload) {
-  // POST /api/ingest chi bat khi server dat INGEST_TOKEN; token nhap o popup.
+  // Gui token da luu tu ban cu neu server yeu cau INGEST_TOKEN.
   try {
     const {ingestToken} = await withTimeout(chrome.storage.local.get(["ingestToken"]), 2000, "read ingest token");
     const r = await fetch(`${SERVER}/api/ingest`, {

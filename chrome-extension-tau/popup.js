@@ -62,12 +62,6 @@ document.getElementById("all").onclick = () =>
   sendMessageSafe({type: "run", limit: 0}, refresh);
 document.getElementById("stop").onclick = () =>
   sendMessageSafe({type: "stop"}, refresh);
-document.getElementById("save").onclick = () =>
-  chrome.storage.local.set({ingestToken: document.getElementById("token").value.trim()});
-chrome.storage.local.get(["ingestToken"], (d) => {
-  if (chrome.runtime.lastError || !d) return;
-  if (d.ingestToken) document.getElementById("token").value = d.ingestToken;
-});
 refresh();
 setInterval(refresh, 2000);
 

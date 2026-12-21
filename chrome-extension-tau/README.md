@@ -1,4 +1,4 @@
-# Theo dõi tàu MarineTraffic v2.5.1
+# Theo dõi tàu MarineTraffic v2.5.3
 
 Tiện ích dành cho Chrome với Manifest V3. Mỗi lần chạy lấy tọa độ từ dấu tàu trên
 bản đồ công khai. Tên, MMSI và shipid lấy từ danh sách của AIS Hub. Từ v2.5.0 tiện ích
@@ -10,7 +10,7 @@ bản đồ công khai. Tên, MMSI và shipid lấy từ danh sách của AIS Hu
    Nếu dùng bản ZIP, chép các tệp bên trong thư mục `chrome-extension-tau`
    vào thư mục có `manifest.json` hiện tại, bao gồm `map-marker.js`, `public-search.js`
    và `vessel-type.js`.
-2. Vào `chrome://extensions`, tải lại **Theo doi tau MarineTraffic**. Kiểm tra phiên bản 2.5.1 (từ bản này chỉ mở tối đa 3 tab song song).
+2. Vào `chrome://extensions`, tải lại **Theo doi tau MarineTraffic**. Kiểm tra phiên bản 2.5.3 (từ 2.5.1 chỉ mở tối đa 3 tab song song).
 3. Chọn **Chạy ngay: test 4 tàu đầu**. Khi chạy xong, mở lại popup để xem
    tọa độ hoặc lý do lỗi của từng tàu. Nút này gửi kết quả qua cùng đường
    với chu kỳ thường. Server xếp lượt đầu khi khởi động và tiếp tục mỗi 60 phút.
@@ -31,7 +31,8 @@ bản đồ công khai. Tên, MMSI và shipid lấy từ danh sách của AIS Hu
   Từ v2.4.15, khi không thấy dấu tàu trên bản đồ tiện ích báo rõ `khong co dau tau tren ban do`
   (hoặc `co nhieu dau tau trung shipid` nếu trùng nhiều dấu); trên AIS Hub các trường hợp thiếu dữ liệu
   từ MarineTraffic được xếp vào nhóm **Chưa rõ**, tách riêng với nhóm **Lỗi** hệ thống.
-- Giới hạn chờ tạo tab 5 giây, tải trang 30 giây và tìm điểm neo 10 giây.
+- Giới hạn chờ tạo tab 5 giây, tải trang 30 giây. Sau khi bản đồ tải, tiện ích dành tối đa
+  15 giây để xác nhận dấu tàu (v2.5.2); đọc trang tìm kiếm và hồ sơ vẫn trong 10 giây.
   Khi gặp trang chặn, tiện ích dừng chu kỳ và tạm ngừng lịch. MarineTraffic được dùng ở chế độ công khai.
 - Đọc tuổi AIS ở bản đồ nếu hiện. Nếu chưa có dòng tuổi AIS, đóng tab bản đồ rồi mở
   hồ sơ công khai của cùng shipid và kiểm tra MMSI trước khi đọc `Position received`.
@@ -62,8 +63,8 @@ bản đồ công khai. Tên, MMSI và shipid lấy từ danh sách của AIS Hu
 - Danh sách lấy từ `GET http://127.0.0.1:8770/api/danh-sach`. Nếu không có,
   tiện ích dùng `danh-sach-fallback.js`. Trong danh sách nhúng có 100 tàu,
   riêng VIFISH 24 chưa có shipid nên sẽ báo lỗi.
-- Kết quả gửi tới `POST http://127.0.0.1:8770/api/ingest`. Nhập INGEST_TOKEN
-  nếu server yêu cầu. Nếu gửi lỗi, tệp `run-*.json` được lưu vào Downloads.
+- Kết quả gửi tới `POST http://127.0.0.1:8770/api/ingest`. Từ v2.5.3, tiện ích
+  vẫn dùng token server đã lưu từ bản cũ nếu có. Nếu gửi lỗi, tệp `run-*.json` được lưu vào Downloads.
   Server tự chuyển tệp hợp lệ vào `trade-tracking\data\inbox\` và nạp theo `run_id`.
 - Giữ các khóa JSON cũ. Với bản ghi `ok`, `ais_received_at` là giờ thu thập theo
   hợp đồng cũ. Tuổi AIS dùng `ais_age_seconds_at_read` và giờ đọc tương ứng.

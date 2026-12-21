@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>AIS Hub · Theo dõi máy bay</title>
+  <link rel="stylesheet" href="https://api.mapbox.com/mapbox-gl-js/v3.9.4/mapbox-gl.css">
+  <link rel="stylesheet" href="/style.css">
+  <script src="https://api.mapbox.com/mapbox-gl-js/v3.9.4/mapbox-gl.js" defer></script>
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="heading">
+      <span class="brand">AIS HUB</span>
+      <h1>Theo dõi máy bay</h1>
+    </div>
+    <div class="feed">
+      <span id="feed-status" class="feed-status" role="status">Đang kết nối…</span>
+      <span id="next-poll" class="next-poll"></span>
+      <a id="flyitaly-source" href="https://flyitalyadsb.com/" target="_blank" rel="noopener noreferrer" hidden>Dữ liệu đã lưu FlyItalyADSB · CC BY-SA 4.0 ↗</a>
+      <a href="https://adsb.fi/" target="_blank" rel="noopener noreferrer">adsb.fi ↗</a>
+      <a href="https://www.flightradar24.com/" target="_blank" rel="noopener noreferrer">Flightradar24 ↗</a>
+      <a href="https://www.adsb.lol/" target="_blank" rel="noopener noreferrer">adsb.lol ↗</a>
+    </div>
+  </header>
+  <main class="layout">
+    <aside class="sidebar" aria-labelledby="fleet-heading">
+      <div class="sidebar-head">
+        <h2 id="fleet-heading">Máy bay Việt Nam</h2>
+        <div class="counts" id="counts"></div>
+        <div class="legend" aria-label="Màu dấu máy bay">
+          <span><i class="dot" data-appearance="airborne"></i>Đang bay</span>
+          <span><i class="dot" data-appearance="ground"></i>Mặt đất</span>
+          <span><i class="dot" data-appearance="stale"></i>Mất dấu</span>
+        </div>
+      </div>
+      <ul id="fleet" class="fleet" aria-label="Danh sách máy bay"></ul>
+    </aside>
+    <section class="map-shell" aria-label="Bản đồ vị trí máy bay">
+      <div id="map"></div>
+      <div class="map-tools">
+        <label class="visually-hidden" for="map-style">Lớp nền bản đồ</label>
+        <select id="map-style">
+          <option value="satellite">Vệ tinh</option>
+          <option value="satellite-streets">Vệ tinh + Đường</option>
+          <option value="dark">Tối</option>
+          <option value="light">Sáng</option>
+          <option value="esri">Esri vệ tinh</option>
+        </select>
+        <button type="button" id="fit-map" disabled>Hiện toàn bộ</button>
+      </div>
+      <p id="map-error" class="map-error" role="status" hidden></p>
+      <article id="details" class="details" aria-label="Thông tin máy bay" hidden></article>
+      <div id="cursor-coordinates" class="cursor-coordinates" aria-label="Tọa độ con trỏ" hidden>
+        <span>Vĩ độ <strong id="cursor-lat">—</strong></span>
+        <span>Kinh độ <strong id="cursor-lon">—</strong></span>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

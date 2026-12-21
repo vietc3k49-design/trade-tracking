@@ -1,6 +1,228 @@
 # Bộ nhớ dự án MarineTraffic
 
-Cập nhật ngày 20/12/2026 theo giờ Việt Nam. Thư mục làm việc là `C:\trade-tracking`.
+Cập nhật ngày 21/12/2026 theo giờ Việt Nam. Thư mục làm việc là `C:\trade-tracking`.
+
+## Đồng bộ mã tàu và máy bay lên GitHub — 21/12/2026
+
+- Cùng dùng nhánh `main` của `vietc3k49-design/trade-tracking`. Repo ở chế độ công khai tại thời điểm đồng bộ. Phạm vi gồm tiện ích tàu `2.5.3`, tiện ích máy bay `1.4.1`, dashboard và server máy bay ở `preview-aircraft/`, cùng mã kiểm thử.
+- Giữ `trade-tracking-feature.bundle` ở máy local vì các commit trong bundle đã có trên `main`. Cấu hình và dữ liệu chạy local tiếp tục nằm ngoài Git.
+- Kiểm thử trước khi push: Node **71/71**, tích hợp tàu bằng HTTP và SQLite tạm **PASS**, tích hợp máy bay **19/19** với `python -X utf8 -B tests/check_aircraft_fallback.py -v` để ghi log tiếng Việt trên Windows. Việc xác minh các phiên bản trên Chrome thật vẫn theo các ghi chú bên dưới.
+
+## Bản vá chống gán nhầm hạ cánh & mở tab mới sạch FR24 (`v1.4.1`) — sáng 21/12/2026
+
+- **Phát hiện sau 6,5 giờ chạy xuyên đêm (`02:13`–`08:45`)**:
+  - `adsb.fi` (15s) chạy ổn định `1.559` lượt, `0` lỗi; `adsb.lol` chạy `51` sự kiện hạ cánh đúng 1 lần, tự nhận diện sân bay (`HAN`, `DAD`, `FUK`, `SGN`, `ICN`).
+  - Nhưng ở nhánh FR24 (`267` POST), `background.js` có lỗi thật: ở Attempt 2 khi `findLiveLink()` đã tìm thấy link live nhưng panel không đọc được tọa độ (do Chrome bị che/tắt màn hình), code không kiểm tra `noLiveLink === true` mà vẫn trả `status: "landed"` của chuyến cũ; đồng thời server trước đó chỉ chặn `recent-cruise` trong `8 phút` và vẫn nhận gói `landed` trống (`destination=None`, `hist_callsign=None`), khiến 7 máy bay đang bay qua vùng mù bị gán nhầm `landed` giữa trời/biển.
+- **Bản sửa `v1.4.1`**:
+  - `chrome-extension-may-bay/` (`v1.4.1`): `tryNavigateAndPoll` theo dõi `foundLiveLink` và `noLiveLink`; `crawlOne()` Attempt 2 chỉ trả `status: "landed"` khi `res2.noLiveLink === true && !res2.foundLiveLink` (tuyệt đối không báo hạ cánh nếu đã thấy link chuyến live). `openOrNavigate()` luôn mở tab mới sạch trong cửa sổ worker (kèm guard timeout chống rò rỉ) và đóng ngay tab cũ (cả khi nhảy sang link live), tránh lớp che/timeout 5 phút của FR24.
+  - `preview-aircraft/server.py`: nâng ngưỡng `HIGH_CRUISE_LANDING_MIN_AGE = 1200s` (20 phút cho `>= 15.000 ft`), `MID_AIRBORNE_LANDING_MIN_AGE = 300s` (5 phút cho `>= 5.000 ft` hoặc `>= 250 kt`), mở rộng `callsign-mismatch` lên `3600s`, và thêm guard `unverified-cruise-landed` (`UNVERIFIED_CRUISE_LANDING_MIN_AGE = 3600s`) từ chối gói `landed` thiếu cả `destination` lẫn `hist_callsign` khi máy bay đang bay hành trình cao.
+- **Đã xác minh**: `python -m py_compile` & `node --check` (4 file JS) **PASS**, `node --test tests/fr24-parser.test.cjs` (**13/13**), `python -B tests/check_aircraft_fallback.py -v` (**19/19**), `node --test tests/cycle.test.cjs tests/marker.test.cjs` (**52/52**), `python -B tests/check_local.py` (**PASS**), review `review-low`: **PASS**.
+- **Còn mở**: Người dùng bấm **Tải lại** tiện ích `C:\trade-tracking\chrome-extension-may-bay` trên `chrome://extensions` để Chrome chính nạp bản **`1.4.1`** và kiểm chứng thu tọa độ live FR24 thật khi máy bay đang bay ra vùng mù.
+
+## Pipeline vòng đời 3 tầng `adsb.fi` (15s) → FR24 (30s, chỉ đang bay mất sóng) → `adsb.lol` (đọc 1 lần khi hạ cánh) (`v1.4.0`) — rạng sáng 21/12/2026
+
+- **Kiến trúc vòng đời đã chốt & triển khai**:
+  1. **Tầng 1 — `adsb.fi` (chính, `ADSB_FI_INTERVAL = 15s`, `FRESH_POSITION_AGE = 30s`)**: luôn ưu tiên tuyệt đối. Live `adsb.fi` không bao giờ bị FR24 ghi đè (`adsb-fi-live`), giành lại quyền từ FR24 trong ngưỡng lệch đồng hồ `ADSB_FI_OVERRIDE_SKEW = 60s` (chỉ khi `is_adsb_fi_live`, bản cũ >30s vẫn không đè FR24 live), và tự động xóa sạch mọi cờ `landed` / `landing_trace_fetched` khi máy bay cất cánh/bắt lại sóng. Khi máy bay `ground=True` mất sóng `adsb.fi` quá `ADSB_FI_GROUND_LANDING_AGE = 60s`, `_mark_grounded_landings_locked()` tự chốt `flight_status="landed"` và xếp đọc `adsb.lol` 1 lần.
+  2. **Tầng 2 — `Flightradar24` (`chrome-extension-may-bay` `v1.4.0`, 30s/lần, CHỈ máy bay ĐANG BAY mất sóng `adsb.fi`)**:
+     - `GET /api/aircraft/missing` bỏ hoàn toàn `landed_check`, chỉ trả máy bay đang bay (`flight_status != "landed"`, `ground is False` hoặc `inferred_airborne`) đã mất sóng `adsb.fi`/live. Máy bay đã hạ cánh, đậu mặt đất hoặc chưa cất cánh không bao giờ gọi FR24.
+     - Chống gán nhầm chuyến cũ: `fr24-parser.js` nhận diện dòng `ESTIMATED` là đang bay (không trượt xuống dòng `LANDED` cũ phía dưới) và có `flightsConflict()` chuẩn hóa tiền tố ICAO↔IATA (`HVN`↔`VN`, `VJC`↔`VJ`, `BAV`↔`QH`, `VAG`↔`VU`, `PIC`↔`BL`, `SPQ`↔`9G`); `server.py` có thêm lớp chặn vật lý `recent-cruise` (≥15.000 ft trong 8 phút / ≥5.000 ft hoặc ≥250 kt trong 3 phút) và `callsign-mismatch` trong 30 phút.
+     - Khi `/api/aircraft/missing` rỗng, extension đứng chờ sạch (0 tab mở, 0 request FR24) và hiện trạng thái chờ `idle_note` trên popup.
+  3. **Tầng 3 — `adsb.lol` (đọc ĐÚNG 1 LẦN khi hạ cánh via `https://api.adsb.lol/1/trace/full/<icao>`)**:
+     - Bỏ poll định kỳ 4 phút / 6 tiếng. `fetch_landing_trace_once()` chỉ chạy tối đa 1 lần cho mỗi lần hạ cánh, lưu cờ bền vững `landing_trace_fetched = True` qua restart (chỉ thử lại khi gặp HTTP 429/503; timeout bị chặn theo thời gian còn lại trước nhịp `adsb.fi` 15s; `ADSB_LOL_LANDING_GAP = 3.0s` khi xử lý backlog).
+     - Tích hợp bảng `AIRPORTS` (22 sân bay dân dụng VN + 59 sân bay quốc tế) + `nearest_airport(..., max_km=30.0)`: tự nhận diện `landing_airport`, `landing_place` (vd `Tân Sơn Nhất (SGN)`), đặt `ground=True`, `altitude_ft=0`, `speed_kt=0`, lưu `landed_at_epoch` (mốc tính tuổi thời gian hạ cánh) và giữ vệt bay thật. Khi `adsb.lol` trả 404 (`used_trace=False`) mà có `destination` hợp lệ từ FR24 cách >35 km, ưu tiên neo về tọa độ sân bay đích (`position_kind="airport"`, không chèn điểm giả vào `trail`).
+- **Giao diện (`preview-aircraft/dashboard.js`, `style.css`, `index.html`)**:
+  - Danh sách đội bay hiện rõ địa điểm đỗ + tuổi thời gian (`Đỗ SGN · 6 giờ trước`, `Đỗ HAN · 2 giờ trước`) và badge nguồn (`adsb.fi`, `FR24 live`, `adsb.lol`, `Sân bay`, `FR24`).
+  - Thẻ chi tiết hiện `Mặt đất` + `0 kt` (không còn tốc độ bay cũ), `Địa điểm đỗ`, `Thời gian hạ cánh` kèm tuổi thời gian, `Nguồn vị trí: adsb.lol (đọc 1 lần khi hạ cánh)` / `adsb.fi (chính · 15s)` / `Flightradar24 (dự phòng · 30s)`; không dead-reckon máy bay đã hạ cánh, vẫn nội suy mượt máy bay đang bay; toàn bộ DOM dùng `textContent`.
+- **Kết quả kiểm thử tự động / mô phỏng (độc lập, loopback tạm, không gọi mạng ngoài)**:
+  - `python -m py_compile preview-aircraft/server.py` & `node --check` 4 file JS: **PASS**.
+  - `node --test tests/fr24-parser.test.cjs`: **13/13 pass** (gồm `flightsConflict` ICAO↔IATA và dòng `Estimated` không trượt xuống `Landed`).
+  - `python -B tests/check_aircraft_fallback.py -v`: **17/17 pass** (phủ đủ 3 tầng, nhịp 15s, đọc `adsb.lol` đúng 1 lần qua restart, cất cánh reset vòng đời, tự chốt `ground=True` sau 60s, fallback sân bay khi 404 không làm bẩn `trail`, 429 retry, `recent-cruise`, `callsign-mismatch`, ưu tiên `destination` khi `used_trace=False`, 400/403).
+  - `node --test tests/cycle.test.cjs tests/marker.test.cjs`: **52/52 pass**; `python -B tests/check_local.py`: **PASS** (hệ thống tàu `:8770` không bị ảnh hưởng).
+  - Review (`review-med` bắt 3 lỗi biên → sửa xong → `review-low` xác nhận 2 vòng): **PASS**.
+- **Kết quả xác minh thực tế trên `:8772` & trình duyệt local (rạng sáng 21/12/2026)**:
+  - Server chạy tại `http://127.0.0.1:8772/` với nhịp `adsb.fi` đều 15s (`02:13:01 → 02:13:16 → 02:13:31 → 02:13:46 → 02:14:01 → 02:14:16 → 02:14:31`).
+  - Đọc 1 lần `adsb.lol` kéo thành công tọa độ đỗ thực tế cho 10 chiếc (điển hình `VN-A396/HVN257` từ giữa biển về đầu đường băng **Tân Sơn Nhất `SGN` `10.83577, 106.69197` lúc `20:10:54 20/12/26`**, cùng `VN-A279`, `VN-A286`, `VN-A912`, `VN-A282`, `VN-A324`, `VN-A397` tại **Nội Bài `HAN`**, `VN-A363`, `VN-A202` tại **Tân Sơn Nhất `SGN`**), cộng thêm `VN-A601` tại `DAD`, `VN-A552` tại `ICN`, `VN-A329` tại `KHH` (12/17 chiếc hạ cánh có tên sân bay đỗ, 17/17 `landing_trace_fetched=True`). Sau khi xong lượt 1 lần và sau khi restart server, `adsb.lol` phát **0 request lặp lại**.
+  - Quan sát trực tiếp vòng đời thật: `VN-A332 (HVN643)` khi vào lại vùng phủ `adsb.fi` ở Cebu (`175 ft`, `10.2957, 123.9676`) tự động xóa cờ `landed` cũ và chuyển về `live / adsb.fi`; lớp bảo vệ `recent-cruise` chặn trực tiếp các POST `landed` cũ từ tiện ích `v1.3.0` chưa tải lại trên Chrome chính (`HVN356` / `VN616`).
+  - Kiểm tra thực tế bằng trình duyệt local (`http://127.0.0.1:8772/`): 0 lỗi JS console, 0 lỗi HTTP local, xác minh trực quan ảnh chụp `HVN257 · VN-A396` đỗ tại Tân Sơn Nhất (`Mặt đất`, `0 kt`, `adsb.lol (đọc 1 lần khi hạ cánh)`, vệt bay dẫn thẳng về sân bay), `VN-A286` đỗ Nội Bài, và `VN-A201 (VJC895)` đang bay live mượt theo `adsb.fi` 15s.
+- **Còn mở (1 thao tác phía người dùng trên Chrome chính)**:
+  - Người dùng bấm **Tải lại** tiện ích `C:\trade-tracking\chrome-extension-may-bay` trên `chrome://extensions` để nâng từ `v1.3.0` lên **`v1.4.0`** (nhận đủ `TreeWalker`, chống `Estimated`/`flightsConflict`, và chế độ chờ sạch khi không có máy bay đang bay mất sóng).
+
+## Kiến trúc ưu tiên 3 tầng `adsb.fi` > FR24 bay live > FR24 lịch sử hạ cánh (`v1.3.0`) — rạng sáng 21/12/2026
+
+- **Quy tắc 3 tầng đã chốt và triển khai chuẩn**:
+  1. **`adsb.fi` là nguồn chính đáng tin nhất**: khi `is_adsb_fi_live(pos, now)` đúng (đang bay hoặc mặt đất), `adsb.fi` luôn thắng tuyệt đối — FR24 (`ok` hay `landed`) bị từ chối với lý do `adsb-fi-live`. Khi `adsb.fi` bắt lại máy bay, `_save_locked` cho phép ghi đè nguồn khác trong độ lệch đồng hồ `ADSB_FI_OVERRIDE_SKEW = 60s` (nhưng chỉ khi bản ghi `adsb.fi` thật sự còn `is_adsb_fi_live`, không cho bản ghi `adsb.fi` cũ 30–60s đè FR24 live!) và tự xóa trạng thái `landed` cũ.
+  2. **Đang bay ngoài vùng phủ `adsb.fi`** (`reason: "airborne_missing"`): đứng đầu `GET /api/aircraft/missing` (sắp xếp mới mất dấu nhất trước), tiện ích `v1.3.0` ưu tiên poll 30s (tìm kép `callsign` + `registration`, tự chuyển `landed` nếu bảng lịch sử báo đã hạ cánh).
+  3. **Đã hạ cánh / trên mặt đất mà `adsb.fi` không đọc được** (`reason: "landed_check"`): nối sau `airborne_missing` (tối đa 3 chiếc/lượt, cooldown 10 phút `_fr24_checked_at` lưu bền vững trong `positions.local.json`), tiện ích mở thẳng trang HTML `/data/aircraft/<reg>` (hỗ trợ cả định dạng badge `HAN VVNB`, bỏ qua dòng `Scheduled`), lưu `flight_status="landed"`, `origin`, `destination`, `landed_at`, `landing_source="Flightradar24"`; nếu máy bay vừa cất cánh lại (`LIVE`) thì tự nâng lên đọc tọa độ live.
+- **UI & chẩn đoán**:
+  - `preview-aircraft/dashboard.js` + `style.css`: gắn nhãn nguồn gọn (`adsb.fi`, `FR24 live`, `FR24`) ngay trong danh sách tàu bay; bảng chi tiết ghi rõ `adsb.fi (chính)` vs `Flightradar24 (dự phòng)` + `Nguồn hạ cánh: Flightradar24`, chỉ hiện `Đang bay` khi `status === "live"`.
+  - `chrome-extension-may-bay/background.js` + `popup.js` (`v1.3.0`): phát hiện cửa sổ Chrome bị che (`len < 300`, `Unlock 60+ premium`) và hiện cảnh báo rõ `occluded_hint` trên popup (đọc lịch sử hạ cánh HTML vẫn chạy bình thường ngay cả khi Chrome bị che sau Edge).
+- **Kết quả xác minh (độc lập + loopback tạm + live `:8772`)**:
+  - `python -m py_compile preview-aircraft/server.py` & `node --check` 4 file JS: **PASS**.
+  - `node --test tests/fr24-parser.test.cjs`: **10/10 pass**.
+  - `python -B tests/check_aircraft_fallback.py -v`: **11/11 pass** (phủ đủ 3 tầng ưu tiên, lệch đồng hồ 60s, không cho `adsb.fi` cũ 45s đè FR24 live, bền vững `_fr24_checked_at` qua restart, 400/403).
+  - `node --test tests/cycle.test.cjs tests/marker.test.cjs`: **52/52 pass**; `python -B tests/check_local.py`: **PASS**.
+  - Review (`review-med` bắt 3 lỗi biên -> sửa -> `review-low` xác nhận lại): **PASS**.
+  - Server `:8772` đã chạy lại với hàng đợi 2 nhóm `airborne_missing` + `landed_check` hoạt động trực tiếp.
+- **Còn mở**: Người dùng tải lại `C:\trade-tracking\chrome-extension-may-bay` (`v1.3.0`) trên Chrome và F5 `http://127.0.0.1:8772/` để kiểm chứng thực tế trên Chrome (nhớ giữ Chrome không bị che kín hoàn toàn nếu muốn FR24 dựng bản đồ live).
+
+## Cập nhật fallback Flightradar24 v1.2.4 (trạng thái hạ cánh) — rạng sáng 21/12/2026
+
+- **Kiểm chứng thực tế trên Chrome thật**:
+  - `v1.2.1` đã thu được thật **`3/3` vị trí từ Flightradar24** lúc `00:43:12` (`VN-A332/HVN643` `19.04832, 117.76701` `505 kt`, `VN-A552/VJC978` `30.11233, 125.04218` `549 kt`, `VN-A289/VAG656` `26.619, 104.43245` `419 kt`).
+  - Phát hiện bug sau đó: `altitude_ft=None` làm `ground=None` khiến `missing_aircraft()` tự loại 3 chiếc đó khỏi vòng 30s; đã sửa suy luận `ground=False` khi `speed_kt >= 60`.
+  - Log `v1.2.2`/`v1.2.3` cho thấy trên trang bản đồ FR24 (kể cả cửa sổ popup `focused: false`), `document.body.innerText` chỉ trả `176–235` ký tự (`"LOG IN on Unlock 60+ premium features..."`), nên chưa đọc được lặp lại tọa độ map live ổn định.
+- **Bản `v1.2.4` — đọc lịch sử hạ cánh từ `/data/aircraft/<đăng-ký>`**:
+  - `fr24-parser.js`: thêm `parseAircraftHistory(text)` tách `flight_status` (`live`/`landed`/`unknown`), `origin`, `destination`, `landed_at`, `callsign`.
+  - `background.js` (`v1.2.4`): khi không thấy link live trên `/data/aircraft/<reg>`, gửi `status: "landed"` kèm chặng/giờ hạ cánh về `POST /api/aircraft/fallback`; không spam tải file JSON; giữ `MAX_PARALLEL=1`, worker popup `focused: false`, cooldown 5 phút cho `khong thay chuyen live`.
+  - `preview-aircraft/server.py`: chấp nhận `status: "landed"` (không bịa `lat`/`lon`, giữ nguyên vệt cũ, không ghi đè tàu `live`), lưu `flight_status`, `origin`, `destination`, `landed_at`, đặt `ground=True` để ngừng poll 30s vô ích; thêm `last_ignored_reasons` vào `live_sources["Flightradar24"]`.
+  - `preview-aircraft/dashboard.js`: hiển thị **`Đã hạ cánh · <Sân bay>`** (appearance `ground`), bổ sung dòng `Trạng thái bay`, `Chặng gần nhất`, `Giờ hạ cánh` trong panel chi tiết.
+- **Đã xác minh**: `node --test tests/fr24-parser.test.cjs` (**9/9**), `python -B tests/check_aircraft_fallback.py` (**6/6**), `node --test tests/cycle.test.cjs tests/marker.test.cjs` (**52/52**), `python -B tests/check_local.py` (**PASS**), review (`review-low`): **PASS**. Server `127.0.0.1:8772` đã khởi động lại (`adsb.fi` 5/20 live).
+- **Còn mở**: Người dùng tải lại `C:\trade-tracking\chrome-extension-may-bay` (`1.2.4`) trên Chrome và xác nhận kết quả thật của `status: "landed"` trên `VN-A363` / `VN-A601` / `VJC129`.
+
+## Tích hợp fallback Flightradar24 (extension v1.1.0) vào cổng 8772 — rạng sáng 21/12/2026
+
+- **Quyết định mới (cập nhật so với quyết định 23:29 ngày 20/12)**: Theo yêu cầu người dùng, bật tầng 2 fallback
+  trên demo cổng `8772` dùng tiện ích [chrome-extension-may-bay/](chrome-extension-may-bay/) (`v1.1.0`, chu kỳ 30 giây)
+  để bù các máy bay mất dấu từ tầng 1 `adsb.fi` / `adsb.lol`. Giữ nguyên giới hạn: không đăng nhập, không vượt
+  Cloudflare/CAPTCHA, dừng ngay khi gặp `BLOCK_MARKERS`, chỉ đọc panel công khai trên Chrome thật.
+- **Server `preview-aircraft/server.py`**:
+  - Thêm `GET /api/aircraft/missing` (trả các tàu bay trong `FLEET` có `status != "live"`).
+  - Thêm `POST /api/aircraft/fallback` (loopback-only, giới hạn 512 KB, khóa `threading.Lock` bảo vệ `self.saved`,
+    `self.snapshot`, `STATE_FILE`), lưu `position_source="Flightradar24"`, `position_kind="live"`, không ghi đè vị trí
+    mới hơn (`position_at > incoming_ts`), cập nhật `live_sources["Flightradar24"]` và publish lại snapshot ngay.
+- **Tiện ích `chrome-extension-may-bay/` (`v1.1.0`)**:
+  - Đổi `DEFAULT_SERVER` từ `http://127.0.0.1:8770` sang `http://127.0.0.1:8772`, thêm `http://localhost/*` vào
+    `host_permissions`.
+  - Sửa MV3 state hydration (`ensureStateLoaded()`), khóa `polling` trong `pollMissing()`, chống rò rỉ tab khi
+    `tabs.create` timeout, sửa race condition `waitTabLoaded`, kiểm tra `blocked` ở cả lần đọc thứ 2, hỗ trợ
+    `icao_hex`-only và mở rộng `findLiveLink`.
+  - Siết regex `callsign`/`registration` trong `fr24-parser.js` (loại `DEC2026`/`UTC07`, hỗ trợ đăng ký không gạch nối
+    như `N123AB`, tránh bắt `GPS ALTITUDE` thay cho barometric altitude).
+  - Sửa `popup.js` (`document.activeElement?.id`, cờ `settingsDirty` để refresh 2s không ghi đè checkbox chưa lưu).
+- **Đã xác minh**:
+  - `node --test tests/fr24-parser.test.cjs`: 6/6 pass.
+  - `python -B tests/check_aircraft_fallback.py`: 5/5 pass (loopback tạm & `STATE_FILE` tạm).
+  - `node --test tests/cycle.test.cjs tests/marker.test.cjs`: 52/52 pass.
+  - `python -B tests/check_local.py`: pass.
+  - Review (`review-low`): `PASS`.
+  - Đã khởi động lại server `127.0.0.1:8772` (PID cũ `31968` đã dừng): `adsb.fi` nhận 4/20 live,
+    `/health` trả `ok`, `/api/aircraft/missing` trả 16 chiếc (`fresh_seconds=30`), `POST /api/aircraft/fallback`
+    (mảng rỗng) trả `200 {"ok":true,...}`.
+- **Còn mở**:
+  - Người dùng cần nạp/tải lại `C:\trade-tracking\chrome-extension-may-bay` trong Chrome (`chrome://extensions`),
+    bấm thử `Kiểm tra 1 chiếc` / chạy thật để xác nhận luồng Chrome thật -> `POST /api/aircraft/fallback`.
+  - Ghi chú nhỏ từ review: `missing_aircraft()` đọc `status` từ `self.snapshot` thay vì tính lại `is_live(pos, now)`
+    giữa 2 tick 30s; `popup.js` phân loại ô test không gạch nối và không phải 6-hex thành `callsign` thay vì
+    nhận diện dạng đăng ký như `N123AB`.
+
+## Gộp bundle nhánh `feature/vessel-type-groups` vào `C:\trade-tracking` — tối 20/12/2026
+
+- Người dùng đặt `trade-tracking-feature.bundle` (từ bản sao khác, ví dụ `H:\trade-tracking`). `main` local được
+  fast-forward lên `819907e` (3 commit: 4 nhóm loại tàu v2.5.0, sửa nhãn/nhóm khi nhập + lịch 60 phút v2.5.1,
+  cột group/label trong CSV). Lịch thu tàu là **60 phút** (`CRAWL_INTERVAL_SECONDS = 60 * 60`), lệnh chạy server không đổi.
+- Bản 2.4.17 chưa commit ở máy này (tải bản đồ 25 giây, đọc dấu tàu 15 giây) được cất vào `git stash`
+  ("local v2.4.17 map timeout ..."). Theo lựa chọn người dùng, chỉ mang phần đọc dấu tàu sang:
+  tiện ích **2.5.2** thêm `MAP_MARKER_TIMEOUT_MS = 15000` cho `stablePosition`; tải trang giữ `LOAD_TIMEOUT_MS = 30000`
+  của nhánh, `MAX_PARALLEL = 3`. Đã kiểm tra: Node 63/63, `python -B tests/check_local.py` đạt.
+- Tối 20/12/2026, người dùng chạy server `C:\trade-tracking` trên cổng 8770. API `/health` trả `ok`; lượt
+  định kỳ #93 được xếp lúc khởi động 20:32:02 và hoàn tất với `run-2026-12-20-203624-42` trên tiện ích cũ.
+  Lịch server là 60 phút. Chữ 15 phút trong popup cũ của tiện ích 2.4.17 là nội dung cố định.
+- Lúc ~20:36, đã chép tiện ích **2.5.2** vào `C:\Users\viet cong\Downloads\chrome-extension-tau (6)\chrome-extension-tau`,
+  đường dẫn đã đối chiếu với cấu hình Chrome `Profile 1`. Mã băm 9/9 tệp chạy khớp nguồn.
+  Còn mở: người dùng sẽ bấm **Tải lại**; chưa xác minh Chrome đã nạp và chạy bản 2.5.2, chưa commit bản này.
+- Lúc ~20:41 ngày 20/12/2026, theo yêu cầu người dùng, tiện ích **2.5.3** bỏ ô và nút lưu token server local
+  khỏi popup. Tiện ích vẫn gửi token đã lưu từ bản trước nếu có; phần cấu hình GitHub của Muse vẫn hoạt động.
+  Đã chép vào cùng thư mục cài và đối chiếu 9/9 tệp. Kiểm thử popup mô phỏng, 63/63 bài Node và
+  `python -B tests/check_local.py` đều đạt.
+  Người dùng tự bấm **Tải lại**. Tại lúc kiểm tra API cổng 8770, không có lượt đang chạy.
+
+## Demo riêng cổng 8772 — 21:11 ngày 20/12/2026
+
+- Đã thay hai tệp sao chép trong `preview-aircraft/` bằng giao diện máy bay và thêm `server.py`, `style.css`.
+  Chạy bằng `python -X utf8 -B -u preview-aircraft/server.py` từ gốc dự án. Tiến trình Python trên loopback 8772
+  gọi một lượt adsb.fi toàn cầu mỗi 30 giây cho đúng 10 mã mẫu bên dưới. Bản đồ dùng cấu hình Mapbox công khai
+  đọc từ 8770, có lớp Esri nếu thiếu cấu hình. Demo chỉ hiển thị máy bay và không ghi vào server hay DB tàu.
+- Lưu tọa độ, mốc nhận tín hiệu, trạng thái mặt đất và tối đa 240 điểm vệt gần nhất mỗi chiếc trong
+  `preview-aircraft/positions.local.json` (Git bỏ qua). Khi mất dữ liệu mới, giữ vị trí cuối đã lưu; chiếc chưa từng
+  có tọa độ hiện `Chưa có dữ liệu`. Demo dùng adsb.fi và giãn chu kỳ theo `Retry-After` khi máy chủ yêu cầu.
+- Đã xác minh HTTP 200 cho trang, JS, CSS, `/health`, API đúng 10 chiếc và hai lượt adsb.fi thành công cách nhau
+  30,007 giây, mỗi lượt có 4/10 vị trí. Kiểm thử mô phỏng đạt với vệt bay, chọn tàu bay, lưu vị trí qua khởi động
+  lại và giữ điểm khi mất dữ liệu. Người dùng tự mở giao diện; chưa xem trong trình duyệt theo yêu cầu.
+  Server 8770 vẫn cùng tiến trình và `/health` trả `ok`.
+- Đã triển khai trên 8772 tối 20/12/2026: dấu máy bay nhìn từ trên xoay theo Bắc bản đồ, ưu tiên `true_heading`
+  đủ mới, dùng `track` làm hướng di chuyển khi thiếu hướng mũi. Dùng `track` và `speed_kt` để ước tính vị trí khi
+  đang bay tối đa 30 giây từ mốc ghi tọa độ. Hết hạn dùng tọa độ đã đo, vệt bay chỉ nối điểm thật. Đã kiểm tra
+  mô phỏng `359° → 1°`, thiếu hướng, vượt đường đổi ngày và hết thời gian ước tính. API thật đã thấy VN-A200 có
+  `track` 257,79° và 411,3 kt. Demo chạy một tiến trình, khóa cổng riêng trên Windows, chu kỳ đo 29,993 giây.
+- Theo yêu cầu tiếp theo, đã thêm vĩ độ và kinh độ tại con trỏ ở góc dưới bên phải riêng 8772, hiển thị 5 chữ số
+  thập phân. Mô phỏng xác minh cập nhật bằng sự kiện bản đồ, chuẩn hóa kinh độ và làm trống khi chuột rời bản đồ.
+  Người dùng tự tải lại trang để kiểm tra trực quan. Cổng chính 8770 giữ cùng tiến trình và trả `ok`.
+- Sau đó đã chuyển riêng giao diện 8772 sang bố cục bản đồ toàn màn hình với danh sách nổi. Rê lên dấu hoặc dòng
+  máy bay hiện thẻ thông tin, nhãn chuyến trên dấu và làm nổi vệt đã ghi. Bấm dấu hoặc dòng để ghim. Dấu đang
+  bay màu vàng, dấu trên mặt đất màu xanh, dấu có vị trí cuối trên không màu xám nhạt bán trong suốt. Vệt đo có
+  lớp mờ cho các máy bay đã có điểm và lớp nổi khi xem. Kiểm thử mô phỏng đạt với rê, ghim, màu, vệt, tọa độ con
+  trỏ. Tài nguyên mới trả HTTP 200 từ 8772. Khi kiểm tra API, có 4/10 máy bay đã tích lũy ít nhất 2 điểm.
+- Lúc 21:44–21:46 ngày 20/12/2026, thử riêng adsb.lol theo yêu cầu. API trực tiếp `/v2/hex/` trả 0/5 vị trí
+  cho các chiếc chưa có tọa độ trong demo. API lịch sử công khai `/1/trace/full/{icao_hex}` trả HTTP 200 và
+  vệt JSON nén gzip cho cả 5 chiếc. Tính giờ điểm cuối bằng `timestamp` cộng số giây của điểm. Giờ Việt Nam:
+  VN-A201 19:57:48, VN-A279 20:36:41, VN-A286 20:58:54, VN-A396 18:45:07, VN-A886 17:57:29.
+  Cả 5 điểm cuối có độ cao trên không. Một lượt cho VN-A886 bị 429 rồi trả 200 sau khi chờ.
+  Endpoint vệt tính vào hạn mức nguồn và khác kho tệp theo ngày. Mới thử độc lập, chưa tích hợp vào demo.
+  [Lược đồ công khai adsb.lol](https://api.adsb.lol/api/openapi.json).
+- Lúc 21:52–21:54 cùng ngày, đã tích hợp và chạy trên 8772. Mỗi lượt adsb.fi 30 giây vẫn tra đủ 10 mã.
+  Nếu thiếu mẫu mới, tra vệt adsb.lol tối đa một chiếc mỗi lượt, ưu tiên chiếc chưa từng có tọa độ, cách ít
+  nhất một giờ mỗi mã qua các lần khởi động và theo `Retry-After` của nguồn. Chỉ thay bằng tọa độ mới hơn.
+  Vệt lịch sử được lưu cùng nguồn, thời gian và tối đa 240 điểm. Giao diện hiện `Lần cuối thấy`, ghi nguồn
+  `Lịch sử adsb.lol` trong thẻ và không chạy nội suy điểm lịch sử. Đã xác minh API thật có tọa độ cho 10/10,
+  phục hồi và ghi đĩa đủ 5/5 chiếc thiếu dữ liệu. Mô phỏng UI đạt, Node 52/52, `tests/check_local.py` đạt.
+  Cổng chính 8770 vẫn trả `ok`. Người dùng tự tải lại trang để xem.
+- Lúc 22:06–22:12, đã trao đổi trong side chat mới của Muse, đo chéo và mở rộng 8772 lên 20 chiếc dân dụng Việt Nam.
+  Thêm 10 mã quan sát từ dữ liệu công khai: `88823a`, `8880ac`, `88821b`, `888187`, `888061`, `888217`,
+  `8881ba`, `88808b`, `8880a5`, `888226`. Tra toàn cầu bằng ICAO; trong phép đo lúc 22:07, adsb.fi có 9/20
+  điểm tuổi dưới 30 giây, hợp với adsb.lol thành 10/20 nhờ thêm VN-A200. OpenSky API mẫu 6 mã trả 0 và điều
+  khoản yêu cầu thỏa thuận bằng văn bản cho tích hợp tự động, nên demo không tích hợp OpenSky.
+- Bản hiện hành gọi adsb.fi mỗi 30 giây và dùng `/v2/hex/` adsb.lol cho các mã thiếu điểm mới, tối đa một lô
+  mỗi 4 phút; `/1/trace/full/` tối đa một lượt mỗi mã trong 6 giờ, ưu tiên mã chưa có tọa độ. Hai loại cộng
+  tối đa 440 lượt/ngày cho 20 chiếc. Ghi mốc trước khi gọi, dùng chung `Retry-After` cho adsb.lol và lưu
+  qua khởi động lại. Chỉ vị trí đo trực tiếp đủ mới mới hiện đang bay, vệt lịch sử luôn là `Lần cuối thấy`.
+- Xác minh 22:12:09 API 8772 có tọa độ đã ghi đĩa đủ 20/20, 7 vị trí mới và 13 vị trí cuối, chu kỳ 30 giây.
+  Test cô lập giả lập nguồn chính lỗi dùng API adsb.lol thật, trả 4 chiếc có vị trí mới qua HTTP demo tạm.
+  Mô phỏng UI, bài kiểm tra hết tuổi điểm và 429, Node 52/52 và `tests/check_local.py` đều đạt. 8770 vẫn `ok`.
+
+### Thử FlyItalyADSB trên 8772 — 23:06 ngày 20/12/2026
+
+- Đọc `FLYITALYADSB_API_KEY` từ `preview-aircraft/.env` (ngoài Git, HTTP trả 404). Người dùng đã điền key và
+  thử API thật trả HTTP 200: FlyItalyADSB có 4/20 vị trí mới, adsb.fi có 6/20, hợp hai nguồn vẫn 6/20 trong lượt đo đó.
+- Một request FlyItalyADSB tra toàn cầu đủ 20 mã ICAO mỗi 15 giây, tối đa 178.560 lượt trong tháng 31 ngày cho demo.
+  adsb.fi tra bù tối đa một lượt mỗi 30 giây khi còn mã thiếu vị trí mới. adsb.lol giữ lịch dự phòng/lịch sử cũ.
+  Chỉ nhận điểm cùng hoặc mới hơn tọa độ đã lưu. Tuổi vị trí mới và giới hạn ước tính vẫn 30 giây.
+  Khi FlyItalyADSB yêu cầu chờ qua `Retry-After`, nguồn dự phòng vẫn tiếp tục. Giao diện ghi nguồn FlyItalyADSB và CC BY-SA 4.0.
+- Đã chạy demo PID 15276, kiểm tra tài nguyên HTTP 200, API 20/20 có tọa độ và lịch 15 giây trên log thật.
+  Mô phỏng kiểm tra batch, 429, lịch dự phòng và ghi đè theo thời gian. Node 52/52 và `tests/check_local.py` đạt.
+  Cổng 8770 cùng PID 25416 và `/health` trả `ok`. Người dùng tự mở demo để xem giao diện.
+
+- Lúc 23:09–23:11, kiểm tra vì VN-A396 (`8880a4`) vẫn hiện điểm adsb.lol lúc 18:45:07. Ba API trực tiếp đều
+  vắng mã này. FlyItalyADSB `/api/aircraft/v2/hex/` trả điểm lịch sử lúc 18:59:16 ở 36.000 ft. So sánh cùng
+  20 mã, endpoint cũ `/v2/icao/` có 3 vị trí mới, endpoint `/hex/` có cùng 3 vị trí mới và 19 tọa độ tổng.
+- Đã chuyển request FlyItalyADSB 15 giây hiện có sang `/api/aircraft/v2/hex/`, nhận vị trí cuối tối đa 48 giờ
+  và gắn nhãn lịch sử với điểm cũ hơn 90 giây. Ngưỡng hiển thị mới vẫn 30 giây. Giữ tọa độ mới hơn có sẵn
+  và bỏ bản sao của cùng điểm lịch sử lệch dưới 1 giây. Kiểm thử mô phỏng đạt. API thật PID 28792 đã hiện
+  VN-A396 lúc 18:59:16 (`last_seen`, nguồn `FlyItalyADSB`), VN-A286 đang nhận qua adsb.fi và 20/20 chiếc có
+  tọa độ tại thời điểm đo. Cổng 8770 giữ cùng tiến trình và `/health` trả `ok`.
+  [Tài liệu tra vị trí cuối FlyItalyADSB](https://flyitalyadsb.com/data/api/docs/adsbx-v2/).
+
+### Ngắt FlyItalyADSB trên 8772 — 23:29 ngày 20/12/2026
+
+- Người dùng yêu cầu quay về adsb.fi mỗi 30 giây và thử lấy vị trí qua tiện ích giống luồng tàu khi mất dấu.
+  Đã bỏ chế độ gọi FlyItalyADSB và đọc key khỏi server demo. Tọa độ đã lưu từ nguồn này được giữ ở trạng thái
+  lịch sử và vẫn ghi đúng nguồn trong giao diện. Tệp `.env` cục bộ nằm ngoài Git và không được server sử dụng.
+- Đã xem Flightradar24 theo ví dụ tọa độ công khai. Điều khoản 2.3 giới hạn thu thập tự động vào API chính thức,
+  vốn yêu cầu đăng ký trả phí, nên demo không thêm tiện ích thu tự động từ website. Luồng miễn phí vẫn xét mã
+  thiếu vị trí sau mỗi vòng và dùng adsb.lol trong giới hạn 4 phút/lô trực tiếp, 6 giờ/mã lịch sử.
+- Demo khởi động lại trên 8772, API xác nhận nguồn chính adsb.fi, nhịp 30 giây và 20/20 chiếc có tọa độ đã ghi.
+  Kiểm thử mô phỏng chỉ tra mã thiếu và giữ điểm cũ đạt. Node 52/52, `python -B tests/check_local.py` đạt.
+  Cổng chính 8770 còn PID 25416 và `/health` trả `ok`.
+  [Điều khoản Flightradar24](https://www.flightradar24.com/terms-of-service).
 
 ## Ghép máy bay với tàu trên cổng 8770 (CHƯA viết mã) — BẢN CHỐT lúc ~18:00 giờ VN ngày 20/12/2026
 
@@ -16,8 +238,8 @@ Cập nhật ngày 20/12/2026 theo giờ Việt Nam. Thư mục làm việc là 
   `https://opensky-network.org/api/states/all?icao24=a&icao24=b`.
 - **Truy vết (yêu cầu người dùng):** mỗi máy bay luôn có một trong hai trạng thái trên bản đồ — **đang bay** (vị trí mới
   từ lượt gọi gần nhất) hoặc **lần cuối cùng thấy** (vị trí, giờ, trên không hay mặt đất, đã mất tín hiệu bao lâu).
-  API các nguồn chỉ trả máy bay đang phát tín hiệu, không trả vị trí cuối, nên **server phải tự lưu vị trí cuối và vệt
-  bay** từ các lượt gọi 30 giây. "API trả trống" = "đang không phát", không phải "nguồn không phủ".
+  API vị trí trực tiếp chỉ trả dữ liệu nguồn vừa nhận được, nên **server phải tự lưu vị trí cuối và vệt bay** từ các lượt
+  gọi 30 giây. Vắng bản ghi nghĩa là nguồn chưa có dữ liệu mới ở lượt đó; không suy ra đã đỗ, tắt máy hay tắt phát đáp.
 - **Nguồn 3 tầng:** tầng 1 **adsb.fi** (giới hạn 1 lượt/giây, không hạn mức ngày; 30 giây = 2.880 lượt/ngày). Tầng 2
   **adsb.lol** (500 lượt/ngày mỗi IP, đặt lại 07:00 giờ VN, không có hạn mức tuần/tháng) và **OpenSky** ẩn danh (400
   lượt/ngày): chỉ gọi cho máy bay mất dấu **khi đang bay**; lần cuối thấy là trên mặt đất thì coi như đã đỗ, không gọi.
@@ -31,6 +253,24 @@ Cập nhật ngày 20/12/2026 theo giờ Việt Nam. Thư mục làm việc là 
   mỗi máy bay ghi rõ nguồn và tuổi vị trí.
 - **Đang chặn việc viết mã:** (1) chưa có danh sách 20 máy bay và loại id; (2) tab khác của người dùng đang có thay đổi
   chưa commit trên 12 tệp gồm `app.py`, `dashboard.js`, `ui.html`, tiện ích — chờ người dùng xác nhận đã xong.
+
+### Thử API adsb.fi ở nhịp 30 giây lúc 20:58–20:59 ngày 20/12/2026
+
+- Người dùng nhắc lại nhịp **1 lượt gọi mỗi 30 giây** và yêu cầu thử API trước khi triển khai. Tên `adsb.li`
+  không phản hồi trong phép thử HTTPS; dùng `opendata.adsb.fi` theo tài liệu chính thức và thiết kế đã chốt.
+- Gọi thật 3 lượt trên máy local, cách nhau đúng 30 giây, cả 3 HTTP 200, độ trễ 688 / 610 / 578 ms. Lượt đầu dùng
+  truy vấn vùng để chọn 20 mã mẫu. Hai lượt `/api/v2/icao/<danh sách>` tra toàn cầu cùng 20 mã trong một yêu cầu mỗi
+  lượt, lần lượt trả tọa độ cho 20/20 và 18/20. 18/18 máy bay có mặt ở cả hai lượt đổi tọa độ.
+- Đây là phép thử ngắn, chưa chạy dài hạn. Đã dừng thử sau 3 lượt; chưa triển khai cổng 8772. Cổng 8770 vẫn trả `ok`.
+
+- **Mẫu 10 máy bay đăng ký Việt Nam, thử lúc 21:04–21:05:** `VN-A200/888224`, `VN-A201/888225`,
+  `VN-A279/88820e`, `VN-A286/888220`, `VN-A329/88808f`, `VN-A332/888093`, `VN-A396/8880a4`,
+  `VN-A619/88816a`, `VN-A643/888140`, `VN-A886/8880e4`. Cả 3 lượt dùng một yêu cầu toàn cầu
+  `/api/v2/icao/<10 mã>` mỗi 30 giây, HTTP 200 trong 594 / 594 / 609 ms. Mỗi lượt đều có vị trí mới cho
+  `VN-A200` (gần Nội Bài), `VN-A329` (khu vực eo biển Đài Loan) và `VN-A619` (khu vực Bangkok).
+  Bảy chiếc còn lại vắng cả 3 lượt. Bản đồ công khai adsb.fi hiện `VN-A643` (VJC903) lần cuối trên mặt đất
+  ở Suvarnabhumi, tốc độ 11 kt, vị trí lúc 20:30:08, khoảng 35 phút trước khi kiểm tra. Đây là mốc nhận dữ liệu,
+  không phải mốc tắt động cơ hay tắt phát đáp. Đã đóng tab thử, chưa chạy cổng 8772.
 
 ### Nhật ký khảo sát và đo (theo thứ tự thời gian; có chỗ đã bị bản chốt ở trên thay thế)
 
